@@ -30,6 +30,8 @@ def _():
     import io
     import json
     import re
+    import threading
+    import time
     import urllib.request as urlreq
 
     import genome_spy as gs
@@ -63,6 +65,8 @@ def _():
         pl,
         pq,
         re,
+        threading,
+        time,
         urlreq,
     )
 
@@ -116,6 +120,8 @@ def _(asset_path, component_color_sequence, load_color_map):
     # ---- Streaming budgets ----
     DETAIL_MAX = 60_000  # focus-tumor cCREs streamed once the view holds at most this many
     COHORT_MAX = 3_000  # cohort ATAC heatmap streams once the view holds at most this many cCREs
+    COHORT_CELLS = 300_000  # ... and at most this many samples x cCREs per push (bounds the websocket frame)
+    SETTLE_S = 0.2  # a pan, zoom or brush reaches the streaming / table cells after this long without movement
     BLOCK = 16_384  # detail-parquet row block read (and cached) at a time for the cohort heatmap
     TABLE_MAX = 5_000
 
@@ -154,6 +160,7 @@ def _(asset_path, component_color_sequence, load_color_map):
         CELL_LINE_CATV1,
         CN_COLORS,
         CN_LEVELS,
+        COHORT_CELLS,
         COHORT_MAX,
         CYTOBAND_URL,
         DETAIL_MAX,
@@ -168,6 +175,7 @@ def _(asset_path, component_color_sequence, load_color_map):
         PRESETS,
         PROGRAMS,
         REFSEQ_URL,
+        SETTLE_S,
         TABLE_MAX,
     )
 
@@ -259,6 +267,7 @@ def _(CATV1, ENCODE, cnv, functools, gzip, io, json, mo, pl, urlreq):
 @app.cell
 def _(
     BLOCK,
+    CN_LEVELS,
     CYTOBAND_URL,
     EMBEDDINGS,
     PROGRAMS,
@@ -266,6 +275,7 @@ def _(
     cnv,
     functools,
     io,
+    json,
     mo,
     np,
     pl,
@@ -343,9 +353,14 @@ def _(
         if src.startswith("http"):
             with urlreq.urlopen(src) as r:
                 src = io.BytesIO(r.read())
+        pf = pq.ParquetFile(src)
+        meta = {k.decode(): v.decode() for k, v in (pf.metadata.metadata or {}).items()}
+        declared = [cnv.cn_label(v) for v in json.loads(meta.get("cn_order", "[]"))]
+        if meta.get("schema_version") != cnv.MEMBERSHIP_SCHEMA_VERSION or declared != CN_LEVELS:
+            raise ValueError("cCRE membership artifact does not match the notebook contract")
         label = dict(read_samples().select("biosample", "label").iter_rows())
         parts = []
-        for batch in pq.ParquetFile(src).iter_batches(batch_size=4, columns=["biosample", "copy_number_code"]):
+        for batch in pf.iter_batches(batch_size=4, columns=["biosample", "copy_number_code"]):
             names = batch.column(0).to_pylist()
             col = batch.column(1)
             vals = col.values.to_numpy(zero_copy_only=False)
@@ -365,23 +380,28 @@ def _(
                             "code": codes[i0].astype(np.int8),
                             "label": [label[b]] * len(i0),
                             "biosample": [b] * len(i0),
+                            "n": (i1 - i0 + 1).astype(np.int32),
                         }
                     )
                 )
-        lv = ["0", "1", "2", "3", "4", "5", "6+", "Unmapped"]
         return pl.concat(parts).with_columns(
-            pl.col("code").cast(pl.Int64).replace_strict(dict(enumerate(lv)), return_dtype=pl.String).alias("copy_number")
+            pl.col("code").cast(pl.Int64).replace_strict(dict(enumerate(CN_LEVELS)), return_dtype=pl.String).alias("copy_number")
         )
 
     @functools.lru_cache(maxsize=6)
     def read_z(column: str) -> pl.Series:
         return cnv.load_detail_column(DETAIL, column)
 
-    @functools.lru_cache(maxsize=4)
-    def read_cn(biosample: str) -> pl.DataFrame:
-        return cnv.load_membership(biosample, reference=cnv.load_ccre_reference()).select(
-            "reference_index", "copy_number_code", "copy_number"
-        )
+    def focus_cn(biosample: str) -> list[pl.Series]:
+        """One tumor's per-cCRE copy number, rows aligned to read_ccre_base() (expanded from COHORT_CN)."""
+        seg = COHORT_CN.filter(pl.col("biosample") == biosample)
+        codes = np.repeat(seg["code"].to_numpy(), seg["n"].to_numpy())
+        if len(codes) != BASE.height:
+            raise KeyError(f"no complete copy-number profile for {biosample!r}")
+        return [
+            pl.Series("copy_number_code", codes, dtype=pl.UInt8),
+            pl.Series("copy_number", CN_LEVELS, dtype=pl.String).gather(codes.astype(np.int64)).alias("copy_number"),
+        ]
 
     @functools.lru_cache(maxsize=1)
     def read_w(model_file: str) -> np.ndarray:
@@ -452,8 +472,8 @@ def _(
         DETAIL,
         LIN,
         SAMPLES,
+        focus_cn,
         read_block,
-        read_cn,
         read_cytobands,
         read_genes,
         read_h,
@@ -507,6 +527,7 @@ def _(INITIAL_FOCUS, mo):
     get_focus, set_focus = mo.state(INITIAL_FOCUS)
     get_sel, set_sel = mo.state(None)
     get_stream, set_stream = mo.state("")
+    get_view, set_view = mo.state(None)  # last settled view; written once per gesture, not per frame
     # Plain mutable store shared by the browser callbacks and the push cells below.
     STATE: dict = {"view": None, "focus_loaded": None, "cohort_key": None, "rows": [], "atac_rows": []}
     return (
@@ -514,9 +535,11 @@ def _(INITIAL_FOCUS, mo):
         get_focus,
         get_sel,
         get_stream,
+        get_view,
         set_focus,
         set_sel,
         set_stream,
+        set_view,
     )
 
 
@@ -864,7 +887,7 @@ def _(
     cohort_atac = {
         "name": "cohort_atac",
         "height": 230,
-        "title": title(f"Cohort - ATAC z per cCRE, with matched normals (streams below ~{COHORT_MAX:,} cCREs in view)"),
+        "title": title(f"Cohort - ATAC z per cCRE, with matched normals (streams below ~{COHORT_MAX:,} cCREs in view, fewer with many tumors)"),
         "layer": [
             {
                 "data": {"name": "cohort_atac"},
@@ -1066,9 +1089,12 @@ def _(
         },
         {"name": "hideNoRead", "value": True, "bind": {"input": "checkbox", "name": "Hide no-read cCREs "}},
         {"name": "zMax", "value": 4, "bind": {"input": "range", "min": 1, "max": 10, "step": 0.5, "name": "Heatmap |z| "}},
-        # Set from Python.
-        {"name": "cohortRows", "value": []},
-        {"name": "atacRows", "value": []},
+        # Set from Python. Row lists travel as "|"-joined strings: GenomeSpy compares parameter values with
+        # ===, so a resent identical string is a no-op where a resent array would re-filter the heatmaps.
+        {"name": "cohortKey", "value": ""},
+        {"name": "atacKey", "value": ""},
+        {"name": "cohortRows", "expr": "split(cohortKey, '|')"},
+        {"name": "atacRows", "expr": "split(atacKey, '|')"},
         {"name": "focusLab", "value": ""},
         {"name": "predUrl", "value": _p.get("pred") or ""},
         {"name": "contribUrl", "value": _p.get("contrib") or ""},
@@ -1104,14 +1130,18 @@ def _(
     BASE,
     BLOCK,
     BROWSER_SPEC,
+    COHORT_CELLS,
     COHORT_CN,
     COHORT_MAX,
     DETAIL_MAX,
     LIN,
     PROGRAMS,
+    SAMPLES,
+    SETTLE_S,
     STATE: dict,
     cnv,
     gs,
+    mo,
     np,
     pa,
     pl,
@@ -1121,6 +1151,9 @@ def _(
     set_focus,
     set_sel,
     set_stream,
+    set_view,
+    threading,
+    time,
 ):
     # ---- Mount GenomeSpy exactly once. Nothing reactive is read here, so no control re-runs this cell. ----
     _DICT_COLS = {"chrom", "class", "copy_number", "nmf", "source", "cell", "label", "biosample", "gene", "kind"}
@@ -1145,11 +1178,16 @@ def _(
     browser = gs.TopLevelSpec.from_dict(BROWSER_SPEC, validate=True).widget(
         inline=True,
         enable_click_events=True,
-        parameter_names=["nav", "sel", "cohortRows", "atacRows", "focusLab", "predUrl", "contribUrl", "motifUrl", "cmpUrl"],
+        parameter_names=["nav", "sel", "cohortKey", "atacKey", "focusLab", "predUrl", "contribUrl", "motifUrl", "cmpUrl"],
     )
 
-    def push(name: str, df: pl.DataFrame) -> None:
-        browser.set_dataset(name, to_arrow(df))
+    def push(name: str, df: pl.DataFrame | pa.Table) -> None:
+        browser.set_dataset(name, df if isinstance(df, pa.Table) else to_arrow(df))
+
+    def dict_column(codes: np.ndarray, values: list[str]) -> pa.DictionaryArray:
+        # Repeated text as a dictionary with the narrowest index type.
+        typ = pa.int8() if len(values) < 128 else pa.int16() if len(values) < 32_768 else pa.int32()
+        return pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int64()).cast(typ), pa.array(values, pa.string()))
 
     _desired: dict = {}
 
@@ -1157,11 +1195,13 @@ def _(
         # Python-owned parameters are kept as one desired state, so values written before the
         # browser mounts are all applied. Navigation ("nav") is sent only when explicitly requested,
         # so these writes never move the view.
+        if "nav" not in values and all(_desired.get(k) == v for k, v in values.items()):
+            return
         _desired.update({k: v for k, v in values.items() if k != "nav"})
         browser.parameter_values = {**_desired, **({"nav": values["nav"]} if "nav" in values else {})}
 
     push("cyto", read_cytobands())
-    push("cohort_cn", COHORT_CN.select("chrom", "start", "end", "copy_number", "label", "biosample"))
+    push("cohort_cn", COHORT_CN.select("chrom", "start", "end", "copy_number", "label"))
 
     _genes = read_genes()
     _genes_lin = _genes["lin"].to_numpy()
@@ -1255,12 +1295,15 @@ def _(
     def stream_cohort(lo: float, hi: float, force: bool = False) -> None:
         rows = STATE.get("atac_cols") or []
         i0, i1 = (int(v) for v in np.searchsorted(LIN, [lo, hi]))
-        if i1 - i0 > COHORT_MAX or not rows:
+        budget = COHORT_CELLS // max(1, len(rows))  # cCREs per push for this many samples
+        limit = min(COHORT_MAX, budget)
+        if i1 - i0 > limit or i1 <= i0 or not rows:
             if STATE.get("cohort_key") is not None:
                 push("cohort_atac", STATE["empty"]["cohort_atac"])
                 STATE["cohort_key"] = None
+            # No live counts here: the text changes only when the limit or the row set does.
             _notify(
-                f"Cohort ATAC heatmap: zoom to ≤ {COHORT_MAX:,} cCREs to stream ({i1 - i0:,} in view)."
+                f"Cohort ATAC heatmap: zoom to ≤ {limit:,} cCREs to stream {len(rows)} samples."
                 if rows
                 else "Cohort ATAC heatmap: pick at least one cohort."
             )
@@ -1268,28 +1311,28 @@ def _(
         got = STATE.get("cohort_key")
         if not force and got is not None and i0 >= got[0] and i1 <= got[1]:
             return
-        pad = (i1 - i0) // 2
+        pad = min((i1 - i0) // 4, (budget - (i1 - i0)) // 2)
         j0, j1 = max(0, i0 - pad), min(len(LIN), i1 + pad)
-        _notify(f"Cohort ATAC heatmap: streaming {j1 - j0:,} cCREs × {len(rows)} samples…")
         b0, b1 = j0 // BLOCK, (j1 - 1) // BLOCK
-        cols = [c for _, c, _, _ in rows]
+        # Cohorts can share an ENCODE normal: read each column once, then index rows into it.
+        cols = list(dict.fromkeys(c for _, c, _, _ in rows))
+        at = {c: k for k, c in enumerate(cols)}
         block = pl.concat([read_block(b).select(cols) for b in range(b0, b1 + 1)])
         block = block.slice(j0 - b0 * BLOCK, j1 - j0)
-        mat = block.to_numpy().T  # samples x cCREs
+        mat = block.to_numpy().T[[at[c] for _, c, _, _ in rows]]  # samples x cCREs
         r_idx, c_idx = np.nonzero(mat > -9.99)
         sl = BASE.slice(j0, j1 - j0)
-        labels = np.asarray([lab for lab, _, _, _ in rows], dtype=object)
-        bios = np.asarray([b for _, _, _, b in rows], dtype=object)
+        chroms = sl["chrom"].unique(maintain_order=True).to_list()
+        chrom_code = sl["chrom"].replace_strict({c: k for k, c in enumerate(chroms)}, return_dtype=pl.Int64).to_numpy()
         push(
             "cohort_atac",
-            pl.DataFrame(
+            pa.table(
                 {
-                    "chrom": sl["chrom"].gather(c_idx),
-                    "start": sl["start"].gather(c_idx).cast(pl.Int32),
-                    "end": sl["end"].gather(c_idx).cast(pl.Int32),
-                    "cCRE": sl["cCRE"].gather(c_idx),
-                    "label": labels[r_idx],
-                    "biosample": bios[r_idx],
+                    "chrom": dict_column(chrom_code[c_idx], chroms),
+                    "start": sl["start"].to_numpy().astype(np.int32)[c_idx],
+                    "end": sl["end"].to_numpy().astype(np.int32)[c_idx],
+                    "cCRE": dict_column(c_idx, sl["cCRE"].fill_null("").to_list()),
+                    "label": dict_column(r_idx, [lab for lab, _, _, _ in rows]),
                     "z": mat[r_idx, c_idx].astype(np.float32),
                 }
             ),
@@ -1301,7 +1344,7 @@ def _(
         "ccres": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "class": pl.String, "tumor_z": pl.Float32, "healthy_z": pl.Float32, "copy_number": pl.String, "nmf": pl.String, "w": pl.Float32}),
         "nmf_stack": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "nmf": pl.String, "weight": pl.Float32, "y0": pl.Float32, "y1": pl.Float32, "rank": pl.Int8}),
         "links": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "tss": pl.Int32, "gene": pl.String, "score": pl.Float32, "cell": pl.String, "source": pl.String}),
-        "cohort_atac": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "cCRE": pl.String, "label": pl.String, "biosample": pl.String, "z": pl.Float32}),
+        "cohort_atac": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "cCRE": pl.String, "label": pl.String, "z": pl.Float32}),
     }
 
     def current_view() -> tuple[float, float]:
@@ -1331,6 +1374,34 @@ def _(
 
     _last = {"sel": None, "nav": None}
 
+    # GenomeSpy publishes nav / sel on every animation frame. Each frame only records the latest value;
+    # a short-lived thread waits until SETTLE_S pass without movement and then sets marimo state once,
+    # so streaming and the selection panels run once per gesture, in ordinary cells on the kernel thread.
+    _settle = {"due": 0.0, "view": None, "sel": None, "waiting": False}
+    _settle_lock = threading.Lock()
+
+    def _flush_when_settled() -> None:
+        while True:
+            with _settle_lock:
+                wait = _settle["due"] - time.monotonic()
+                if wait <= 0:
+                    view, sel = _settle["view"], _settle["sel"]
+                    _settle.update(view=None, sel=None, waiting=False)
+                    break
+            time.sleep(wait)
+        if view is not None:
+            set_view(view)
+        if sel is not None:
+            set_sel(sel)
+
+    def _settle_later(**latest) -> None:
+        with _settle_lock:
+            _settle.update(latest, due=time.monotonic() + SETTLE_S)
+            if _settle["waiting"]:
+                return
+            _settle["waiting"] = True
+        mo.Thread(target=_flush_when_settled, daemon=True).start()
+
     def _on_params(change):
         vals = dict(change.get("new") or {})
         if "nav" in vals:
@@ -1338,18 +1409,19 @@ def _(
             if iv != _last["nav"]:
                 _last["nav"] = iv
                 STATE["view"] = iv
-                stream_focus(*iv)
-                stream_cohort(*iv)
+                _settle_later(view=iv)
         if "sel" in vals:
             iv = interval_of(vals["sel"])
             if iv and iv != _last["sel"]:
                 _last["sel"] = iv
-                set_sel((iv[0], iv[1], "brushed interval"))
+                _settle_later(sel=(iv[0], iv[1], "brushed interval"))
+
+    _biosample_of = dict(SAMPLES.select("label", "biosample").iter_rows())
 
     def _on_click(_change):
         d = dict(browser.clicked_datum or {})
-        if d.get("biosample") and "label" in d and "tumor_z" not in d:
-            set_focus(d["biosample"])  # a row of a cohort heatmap
+        if d.get("label") in _biosample_of:
+            set_focus(_biosample_of[d["label"]])  # a row of a cohort heatmap
             return
         if not d.get("chrom") or d.get("start") is None:
             return
@@ -1375,6 +1447,15 @@ def _(
         stream_cohort,
         stream_focus,
     )
+
+
+@app.cell
+def _(current_view, get_view, stream_cohort, stream_focus):
+    # ---- Stream the visible window once a pan / zoom has settled ----
+    if get_view() is not None:
+        stream_focus(*current_view())
+        stream_cohort(*current_view())
+    return
 
 
 @app.cell
@@ -1435,12 +1516,12 @@ def _(
     DETAIL,
     SAMPLES,
     cnv,
+    focus_cn,
     get_focus,
     mo,
     np,
     pl,
     push,
-    read_cn,
     read_z,
     set_params,
 ):
@@ -1453,7 +1534,8 @@ def _(
         frame = BASE.with_columns(
             read_z(DETAIL.columns[focus]).alias("tumor_z"),
             (read_z(healthy_col) if healthy_col else pl.lit(None, dtype=pl.Float32)).alias("healthy_z"),
-        ).join(read_cn(focus), on="reference_index", how="left", maintain_order="left")
+            *focus_cn(focus),
+        )
     _codes = frame["copy_number_code"].to_numpy()
     _mapped = _codes[_codes < 7]
     modal_cn = int(np.bincount(_mapped).argmax()) if _mapped.size else 2
@@ -1677,12 +1759,18 @@ def _(
     _atac = []
     for _cohort in rows_df["cohort"].unique(maintain_order=True).to_list():
         _sub = rows_df.filter(pl.col("cohort") == _cohort)
-        for _h in sorted({DETAIL.healthy.get(b) for b in _sub["biosample"]} - {None}):
-            _tissue = _sub.filter(pl.col("healthy_column") == _h)["encode_tissue"].first()
-            _atac.append((f"normal {_cohort}: {_tissue or _h[2:]}", _h, "normal", ""))
+        _normals = {
+            _h: _sub.filter(pl.col("healthy_column") == _h)["encode_tissue"].first() or _h[2:]
+            for _h in sorted({DETAIL.healthy.get(b) for b in _sub["biosample"]} - {None})
+        }
+        _tissues = list(_normals.values())
+        for _h, _tissue in _normals.items():
+            # Labels are row keys: add the accession when a cohort has several normals of one tissue.
+            _acc = f" {_h[2:]}" if _tissues.count(_tissue) > 1 else ""
+            _atac.append((f"normal {_cohort}: {_tissue}{_acc}", _h, "normal", ""))
         _atac += [(r["label"], r["column"], "tumor", r["biosample"]) for r in _sub.iter_rows(named=True)]
     STATE["atac_cols"] = _atac
-    set_params(cohortRows=rows_df["label"].to_list(), atacRows=[a[0] for a in _atac])
+    set_params(cohortKey="|".join(rows_df["label"]), atacKey="|".join(a[0] for a in _atac))
     with mo.status.spinner(title="Streaming cohort ATAC for the current view…"):
         stream_cohort(_lo, _hi, force=True)
     return row_note, rows_df
@@ -1782,31 +1870,19 @@ def _(cnv, go_to, goto_text, html, pl, re, read_genes):
 @app.cell
 def _(
     cohorts_ms,
-    compare_dd,
     compare_model,
     e2g_links,
     e2g_meta,
-    events_dd,
-    focus_aliquot_dd,
-    focus_cancer_dd,
-    focus_patient_dd,
-    get_stream,
-    goto_text,
-    goto_warning,
     header,
     healthy_col,
     mo,
     modal_cn,
-    model_dd,
-    preset_dd,
-    primary_dd,
     primary_model,
-    resort_btn,
     row_note,
     rows_df,
     sample16,
-    sort_dd,
 ):
+    # ---- Header text. Separate from the controls so a text change never re-sends the dropdowns. ----
     def _model_txt(m, tag):
         m = m or {}
         if m.get("annotation"):
@@ -1824,16 +1900,36 @@ def _(
     )
     _ref = f"{header['encode_tissue']} ({healthy_col[2:]})" if healthy_col else "no matched ENCODE normal"
     _n = rows_df.height
+    mo.md(
+        "### Epifolio Genome Workbench "
+        "<span style='font-size:0.85rem;font-weight:400;opacity:0.75'>"
+        f"— focus <b>{sample16}</b> · {header['sex']}, {header['age']} y · {header['diagnosis']} · "
+        f"normal: {_ref} · ploidy {modal_cn} · heatmaps: {_n} tumors in {', '.join(cohorts_ms.value) or 'no cohort'}</span>"
+        f"<br><span style='font-size:0.74rem;opacity:0.65'>{_model_txt(primary_model, 'Primary')} · "
+        f"{_model_txt(compare_model, 'Compare')} · {_e2g} · {row_note}</span>"
+    )
+    return
+
+
+@app.cell
+def _(
+    cohorts_ms,
+    compare_dd,
+    events_dd,
+    focus_aliquot_dd,
+    focus_cancer_dd,
+    focus_patient_dd,
+    goto_text,
+    goto_warning,
+    mo,
+    model_dd,
+    preset_dd,
+    primary_dd,
+    resort_btn,
+    sort_dd,
+):
     mo.vstack(
         [
-            mo.md(
-                "### Epifolio Genome Workbench "
-                "<span style='font-size:0.85rem;font-weight:400;opacity:0.75'>"
-                f"— focus <b>{sample16}</b> · {header['sex']}, {header['age']} y · {header['diagnosis']} · "
-                f"normal: {_ref} · ploidy {modal_cn} · heatmaps: {_n} tumors in {', '.join(cohorts_ms.value) or 'no cohort'}</span>"
-                f"<br><span style='font-size:0.74rem;opacity:0.65'>{_model_txt(primary_model, 'Primary')} · "
-                f"{_model_txt(compare_model, 'Compare')} · {_e2g} · {row_note} · {get_stream()}</span>"
-            ),
             mo.hstack(
                 [focus_cancer_dd, focus_patient_dd, focus_aliquot_dd, model_dd, events_dd, preset_dd, goto_text],
                 justify="start",
@@ -1845,6 +1941,13 @@ def _(
         + ([mo.callout(mo.md(goto_warning), kind="warn")] if goto_warning else []),
         gap=0.3,
     )
+    return
+
+
+@app.cell
+def _(get_stream, mo):
+    # Streaming status, alone in its cell: the only output a pan or zoom updates.
+    mo.Html(f"<span style='font-size:0.74rem;opacity:0.65'>{get_stream()}</span>")
     return
 
 
@@ -2362,14 +2465,14 @@ def _(COHORT_MAX, DETAIL_MAX, EMBEDDINGS, cnv, mo, sections):
 
     **Why it no longer restarts.** The view is created once per session. Controls never rebuild it:
     navigation writes the `nav` interval that drives the x domain; cohort choice and row order write the
-    `cohortRows` / `atacRows` parameters that define the heatmap rows; switching CATv1 models rewrites URL
+    `cohortKey` / `atacKey` parameters that define the heatmap rows; switching CATv1 models rewrites URL
     parameters, so GenomeSpy streams the new bigWigs in place; the focus tumor, NMF model and visible
     window only swap datasets. Display options (colour mode, program filter, no-read cCREs, heatmap
     range) are GenomeSpy inputs under the view and never reach Python.
 
     **What streams when.** Genome-wide: the focus tumor's 5,000 bins and every tumor's CN segments.
     ≤ {DETAIL_MAX:,} cCREs in view: per-cCRE focus detail, stacked loadings, links and genes.
-    ≤ {COHORT_MAX:,} cCREs: the cohort ATAC heatmap, read in 16k-row blocks of the detail parquet.
+    ≤ {COHORT_MAX:,} cCREs (fewer with many tumors): the cohort ATAC heatmap, read in 16k-row blocks of the detail parquet.
     Below ~300 bp: hg38 letters scaled by contribution score (browser-side FASTA + bigWig lookup).
     """
                 ).style({"font-size": "0.85rem"}),
