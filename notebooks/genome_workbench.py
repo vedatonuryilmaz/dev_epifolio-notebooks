@@ -85,6 +85,9 @@ def _(asset_path, component_color_sequence, load_color_map):
     FASTA_URL = "https://data.genomespy.app/genomes/hg38/hg38.fa"
     CATV1 = "https://huggingface.co/programmable-genomics/CATv1"
     ENCODE = "https://www.encodeproject.org"
+    # Corces et al. 2018 TCGA ATAC insertion bigWigs (one per technical replicate), plus a JSON index
+    # beside the folder: "{cohort}-X###-S##" (the tail of a payload biosample) -> replicate file names.
+    TCGA_BW = "https://users.abdenlab.org/voy/itcr/epifolio/data/TCGA/ATAC_bigwigs"
 
     # ---- Epifolio palettes ----
     CN_LEVELS = ["0", "1", "2", "3", "4", "5", "6+", "Unmapped"]
@@ -177,11 +180,12 @@ def _(asset_path, component_color_sequence, load_color_map):
         REFSEQ_URL,
         SETTLE_S,
         TABLE_MAX,
+        TCGA_BW,
     )
 
 
 @app.cell
-def _(CATV1, ENCODE, cnv, functools, gzip, io, json, mo, pl, urlreq):
+def _(CATV1, ENCODE, TCGA_BW, cnv, functools, gzip, io, json, mo, pl, urlreq):
     # ---- External atlases: CATv1 sequence models and ENCODE-rE2G links ----
     def _get(url: str, headers: dict | None = None, timeout: int = 60) -> bytes:
         req = urlreq.Request(url, headers={"User-Agent": "epifolio-notebook", **(headers or {})})
@@ -261,7 +265,27 @@ def _(CATV1, ENCODE, cnv, functools, gzip, io, json, mo, pl, urlreq):
             return {"annotation": ann["accession"], "description": ann.get("description", "")}, links
         return None, None
 
-    return read_catv1_meta, resolve_e2g, resolve_model
+    @functools.lru_cache(maxsize=1)
+    def _tcga_bw_index() -> dict:
+        return json.loads(_get(f"{TCGA_BW}.json"))
+
+    @functools.lru_cache(maxsize=64)
+    def resolve_bigwigs(biosample: str, encff: str | None) -> dict:
+        """Streamable signal bigWigs for a focus tumor, as browser parameter values: its TCGA ATAC
+        replicates and its matched ENCODE normal (the payload's fold-change file, direct S3 URL).
+        A missing replicate or normal repeats the first replicate's URL, which the track filters out."""
+        p = biosample.split("-")
+        files = _tcga_bw_index().get(f"{p[0]}-{p[-2]}-{p[-1]}", [])
+        if not files:
+            return {}
+        t = [f"{TCGA_BW}/{f}" for f in files]
+        normal = None
+        if encff:
+            hits = _encode_json(f"/search/?type=File&accession={encff}&field=cloud_metadata.url&format=json").get("@graph", [])
+            normal = (hits[0].get("cloud_metadata") or {}).get("url") if hits else None
+        return {"tumorBw1": t[0], "tumorBw2": t[1] if len(t) > 1 else t[0], "normalBw": normal or t[0]}
+
+    return read_catv1_meta, resolve_bigwigs, resolve_e2g, resolve_model
 
 
 @app.cell
@@ -295,7 +319,7 @@ def _(
             pl.scan_parquet(DATA.source_for("index"))
             .select(
                 "biosample", "patient_id", "cancer", "sex", "age", "diagnosis",
-                "encode_tissue", "healthy_status", "healthy_column",
+                "encode_tissue", "healthy_status", "healthy_column", "encode_encff",
             )
             .unique("biosample")
             .collect()
@@ -491,6 +515,7 @@ def _(
     mo,
     pl,
     read_catv1_meta,
+    resolve_bigwigs,
     resolve_model,
 ):
     # ---- Initial focus tumor and its tissue-matched sequence models (spec defaults only) ----
@@ -517,6 +542,11 @@ def _(
             except Exception:
                 _m = {}
             INITIAL_URLS[_key] = _m
+        try:
+            _encff = SAMPLES.filter(pl.col("biosample") == INITIAL_FOCUS)["encode_encff"].first()
+            INITIAL_URLS["bw"] = resolve_bigwigs(INITIAL_FOCUS, _encff)
+        except Exception:
+            INITIAL_URLS["bw"] = {}
     return INITIAL_FOCUS, INITIAL_URLS, default_models
 
 
@@ -594,17 +624,7 @@ def _(
     _cn_scale = {"domain": CN_LEVELS, "range": CN_COLORS}
     _fade_out = {"unitsPerPixel": [60_000, 20_000], "values": [1, 0]}
     _fade_in = {"unitsPerPixel": [60_000, 20_000], "values": [0, 1]}
-    _noread = {"type": "filter", "expr": "!hideNoRead || datum.tumor_z > -9.99"}
     _prog = {"type": "filter", "expr": "progFocus == 'all' || datum.nmf == progFocus"}
-    _ccre_tip = [
-        {"field": "cCRE", "title": "cCRE"},
-        {"field": "class", "title": "ENCODE class"},
-        {"field": "copy_number", "title": "ASCAT CN"},
-        {"field": "tumor_z", "title": "Tumor ATAC z", "format": ".2f"},
-        {"field": "healthy_z", "title": "Normal z", "format": ".2f"},
-        {"field": "nmf", "title": "Dominant program"},
-        {"field": "w", "title": "Loading", "format": ".3f"},
-    ]
     _bin_tip = [
         {"field": "start", "title": "Bin start"},
         {"field": "end", "title": "Bin end"},
@@ -759,64 +779,63 @@ def _(
         },
     }
 
-    def z_track(name, field, label, height, coloured):
-        fill = {"value": "#94a3b8"}
-        line = "#1e293b" if coloured else "#475569"
-
-        def profile(data, filters, tooltip, max_gap):
-            # Continuous z profile: a 3-point running mean, joined to the next point by a line segment and
-            # shaded down to zero. GenomeSpy has no line/area mark, so both come from a window transform
-            # over neighbours, applied after the filters so hidden cCREs never bridge the line.
-            steps = filters + [
+    def bw_track(name, label, height, reps):
+        # Signal bigWigs streamed by the browser: GenomeSpy reads only the visible window, from the zoom
+        # level that fits it. Drawn like a profile: each bin shaded down to zero, plus a line joining
+        # neighbouring bins (GenomeSpy has no line mark, so a window transform pairs each bin with the next;
+        # bins that do not abut get a zero-length segment, so gaps are not bridged).
+        # A replicate whose URL repeats the first replicate's has no file of its own and is filtered out.
+        layers = []
+        for url_param, hide_expr, line, dash, tip in reps:
+            steps = ([{"type": "filter", "expr": hide_expr}] if hide_expr else []) + [
                 {"type": "formula", "expr": "(datum.start + datum.end) / 2", "as": "_x"},
-                {"type": "window", "groupby": ["chrom"], "sort": {"field": "_x"}, "ops": ["mean"], "fields": [field], "frame": [-1, 1], "as": ["_zs"]},
-                {"type": "window", "groupby": ["chrom"], "sort": {"field": "_x"}, "ops": ["lead", "lead"], "fields": ["_x", "_zs"], "as": ["_x2", "_zs2"]},
-                {"type": "filter", "expr": f"isValid(datum._x2) && datum._x2 - datum._x <= {max_gap}"},
-                {"type": "formula", "expr": "(datum._zs + datum._zs2) / 2", "as": "_zm"},
+                {"type": "window", "groupby": ["chrom"], "sort": {"field": "start"}, "ops": ["lead", "lead", "lead"], "fields": ["_x", "score", "start"], "as": ["_xn", "_sn", "_stn"]},
+                {"type": "formula", "expr": "isValid(datum._xn) && datum._stn <= datum.end", "as": "_joined"},
+                {"type": "formula", "expr": "datum._joined ? datum._xn : datum._x", "as": "_x2"},
+                {"type": "formula", "expr": "datum._joined ? datum._sn : datum.score", "as": "_s2"},
             ]
-            return [
+            rule = {"type": "rule", "size": 1.4, "color": line, "tooltip": None}
+            if dash:
+                rule["strokeDash"] = dash
+            layers.append(
                 {
-                    "data": data,
+                    "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 2}},
                     "transform": steps,
-                    "mark": {"type": "rect", "minWidth": 0.5, "opacity": 0.3},
-                    "encoding": {"x": X("_x"), "x2": X2("_x2"), "y": {"field": "_zm", "type": "quantitative"}, "y2": {"datum": 0}, "color": fill, "tooltip": tooltip},
-                },
-                {
-                    "data": data,
-                    "transform": steps,
-                    "mark": {"type": "rule", "size": 1.4, "color": line, "tooltip": None},
-                    "encoding": {"x": X("_x"), "x2": X2("_x2"), "y": {"field": "_zs", "type": "quantitative"}, "y2": {"field": "_zs2"}},
-                },
-            ]
-
-        _ccre_filters = [_noread, _prog] if coloured else [{"type": "filter", "expr": f"datum.{field} > -9.99"}, _prog]
+                    "layer": [
+                        {
+                            "mark": {"type": "rect", "minWidth": 0.5, "opacity": 0.3},
+                            "encoding": {"x": X(), "x2": X2(), "y2": {"datum": 0}, "color": {"value": "#94a3b8"}, "tooltip": [{"field": "score", "title": tip, "format": ".2f"}]},
+                        },
+                        {"mark": rule, "encoding": {"x": X("_x"), "x2": X2("_x2"), "y2": {"field": "_s2"}}},
+                    ],
+                }
+            )
         return {
             "name": name,
             "height": height,
             "title": title(label),
             "encoding": {
-                "y": {
-                    "field": field,
-                    "type": "quantitative",
-                    "title": None,
-                    "scale": {"domain": [-3, 5], "clamp": True},
-                    "axis": {"tickCount": 3},
-                }
+                "y": {"field": "score", "type": "quantitative", "title": None, "scale": {"zero": True}, "axis": {"tickCount": 3}}
             },
-            "layer": [
-                {
-                    "data": {"values": [{}]},
-                    "mark": {"type": "rule", "color": "#94a3b8", "strokeDash": [3, 3], "tooltip": None},
-                    "encoding": {"y": {"datum": 0, "type": "quantitative"}},
-                },
-                {"opacity": _fade_out, "layer": profile({"name": "bins"}, [{"type": "filter", "expr": f"isValid(datum.{field})"}], _bin_tip, 1e12)},
-                {"opacity": _fade_in, "layer": profile({"name": "ccres"}, _ccre_filters, _ccre_tip, 50_000)},
-            ],
+            "layer": layers,
         }
 
-    tumor = z_track("tumor", "tumor_z", "Focus tumor - ATAC z (shift+drag to select)", 96, True)
+    tumor = bw_track(
+        "tumor",
+        "Focus tumor - TCGA ATAC insertions, T1 solid / T2 dashed (shift+drag to select)",
+        96,
+        [
+            ("tumorBw1", None, "#1e293b", None, "Tumor ATAC insertions (T1)"),
+            ("tumorBw2", "tumorBw2 != tumorBw1", "#1e293b", [4, 2], "Tumor ATAC insertions (T2)"),
+        ],
+    )
     tumor["params"] = [{"name": "sel", "select": {"type": "interval", "encodings": ["x"]}}]
-    normal = z_track("normal", "healthy_z", "Matched ENCODE normal - ATAC z", 44, False)
+    normal = bw_track(
+        "normal",
+        "Matched ENCODE normal - ATAC fold change",
+        44,
+        [("normalBw", "normalBw != tumorBw1", "#475569", None, "Normal ATAC fold change")],
+    )
 
     nmf = {
         "name": "nmf",
@@ -1102,7 +1121,7 @@ def _(
         ],
     }
 
-    _p, _c = INITIAL_URLS["p"], INITIAL_URLS["c"]
+    _p, _c, _bw = INITIAL_URLS["p"], INITIAL_URLS["c"], INITIAL_URLS["bw"]
     _params = [
         {"name": "nav"},
         # Browser-only display controls (rendered by GenomeSpy; no Python round trip).
@@ -1111,7 +1130,6 @@ def _(
             "value": "all",
             "bind": {"input": "select", "options": ["all"] + PROGRAMS, "name": "Only program "},
         },
-        {"name": "hideNoRead", "value": True, "bind": {"input": "checkbox", "name": "Hide no-read cCREs "}},
         {"name": "zMax", "value": 4, "bind": {"input": "range", "min": 1, "max": 10, "step": 0.5, "name": "Heatmap |z| "}},
         # Set from Python. Row lists travel as "|"-joined strings: GenomeSpy compares parameter values with
         # ===, so a resent identical string is a no-op where a resent array would re-filter the heatmaps.
@@ -1124,6 +1142,9 @@ def _(
         {"name": "contribUrl", "value": _p.get("contrib") or ""},
         {"name": "motifUrl", "value": _p.get("motifs") or ""},
         {"name": "cmpUrl", "value": _c.get("contrib") or ""},
+        {"name": "tumorBw1", "value": _bw.get("tumorBw1") or ""},
+        {"name": "tumorBw2", "value": _bw.get("tumorBw2") or ""},
+        {"name": "normalBw", "value": _bw.get("normalBw") or ""},
     ]
     # Genes -> rE2G links -> cCREs -> focus tumor CN + ATAC vs matched normal -> NMF loadings ->
     # sequence-model tracks -> cohort ATAC heatmap -> cohort copy number.
@@ -1202,7 +1223,7 @@ def _(
     browser = gs.TopLevelSpec.from_dict(BROWSER_SPEC, validate=True).widget(
         inline=True,
         enable_click_events=True,
-        parameter_names=["nav", "sel", "cohortKey", "atacKey", "focusLab", "predUrl", "contribUrl", "motifUrl", "cmpUrl"],
+        parameter_names=["nav", "sel", "cohortKey", "atacKey", "focusLab", "predUrl", "contribUrl", "motifUrl", "cmpUrl", "tumorBw1", "tumorBw2", "normalBw"],
     )
 
     def push(name: str, df: pl.DataFrame | pa.Table) -> None:
@@ -1547,6 +1568,7 @@ def _(
     pl,
     push,
     read_z,
+    resolve_bigwigs,
     set_params,
 ):
     # ---- Load the focus tumor genome-wide and push it into the running browser ----
@@ -1588,7 +1610,12 @@ def _(
     )
     push("segments", cn_segments.select("chrom", "start", "end", "copy_number", "n_ccres"))
     push("overview_cn", cn_segments.select("chrom", "start", "end", "copy_number"))
-    set_params(focusLab=header["label"])
+    # The top two tracks stream this tumor's ATAC bigWigs and its matched normal's; only URLs change.
+    try:
+        _bw = resolve_bigwigs(focus, header["encode_encff"])
+    except Exception:
+        _bw = {}
+    set_params(focusLab=header["label"], **_bw)
     return cn_segments, focus, frame, header, healthy_col, modal_cn, sample16
 
 
