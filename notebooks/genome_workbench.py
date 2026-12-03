@@ -521,18 +521,37 @@ def _(
 
 
 @app.cell
-def _(INITIAL_FOCUS, mo):
+def _(INITIAL_FOCUS, SAMPLES, mo):
     # Cross-cell state. The browser writes these from its callbacks; it never reads them,
     # so the browser cell itself is never re-run by them.
-    get_focus, set_focus = mo.state(INITIAL_FOCUS)
+    # Self-loops: the focus dropdowns set focus and must re-run to refresh their own options.
+    get_focus, _set_focus = mo.state(INITIAL_FOCUS, allow_self_loops=True)
+    _cohort_of = dict(SAMPLES.select("biosample", "cohort").iter_rows())
+    # Home cohort = the focus tumor's cohort; changes only when the cohort does, so the heatmaps
+    # are not re-sorted or re-streamed when switching patients within a cohort.
+    get_home, _set_home = mo.state(_cohort_of[INITIAL_FOCUS])
     get_sel, set_sel = mo.state(None)
     get_stream, set_stream = mo.state("")
     get_view, set_view = mo.state(None)  # last settled view; written once per gesture, not per frame
     # Plain mutable store shared by the browser callbacks and the push cells below.
-    STATE: dict = {"view": None, "focus_loaded": None, "cohort_key": None, "rows": [], "atac_rows": []}
+    STATE: dict = {
+        "view": None, "focus_loaded": None, "cohort_key": None, "rows": [], "atac_rows": [],
+        "focus": INITIAL_FOCUS, "home": _cohort_of[INITIAL_FOCUS],
+    }
+
+    def set_focus(biosample):
+        if biosample == STATE["focus"]:  # re-clicking the focus row is a no-op
+            return
+        STATE["focus"] = biosample
+        if _cohort_of[biosample] != STATE["home"]:
+            STATE["home"] = _cohort_of[biosample]
+            _set_home(STATE["home"])
+        _set_focus(biosample)
+
     return (
         STATE,
         get_focus,
+        get_home,
         get_sel,
         get_stream,
         get_view,
@@ -850,12 +869,17 @@ def _(
             "axis": {"title": None, "labelFontSize": 8, "labelOverlap": "greedy", "labelSeparation": 2, "ticks": False},
         }
 
-    def focus_outline(source_name, rows_param):
+    def focus_outline(rows_param):
+        # One full-width frame on the focus row, independent of the streamed data.
+        # Unfilled, so clicks on the row still reach the heatmap marks underneath.
         return {
-            "data": {"name": source_name},
-            "transform": [{"type": "filter", "expr": f"datum.label == focusLab && indexof({rows_param}, datum.label) >= 0"}],
-            "mark": {"type": "rect", "fillOpacity": 0, "stroke": "#111827", "strokeWidth": 1.2, "minWidth": 1, "tooltip": None},
-            "encoding": {"x": X(), "x2": X2(), "y": heat_y(rows_param)},
+            "data": {"values": [{}]},
+            "transform": [
+                {"type": "formula", "expr": "focusLab", "as": "label"},
+                {"type": "filter", "expr": f"indexof({rows_param}, datum.label) >= 0"},
+            ],
+            "mark": {"type": "rect", "filled": False, "stroke": "#00e676", "strokeWidth": 1.5, "tooltip": None},
+            "encoding": {"y": heat_y(rows_param)},
         }
 
     cohort_cn = {
@@ -880,7 +904,7 @@ def _(
                     ],
                 },
             },
-            focus_outline("cohort_cn", "cohortRows"),
+            focus_outline("cohortRows"),
         ],
     }
 
@@ -915,7 +939,7 @@ def _(
                     ],
                 },
             },
-            focus_outline("cohort_atac", "atacRows"),
+            focus_outline("atacRows"),
         ],
     }
 
@@ -1463,7 +1487,7 @@ def _(MODELS, PRESETS, SAMPLES, mo):
     # ---- Controls that do not depend on the focus tumor ----
     model_dd = mo.ui.dropdown(options=list(MODELS), value="CN-aware adjusted", label="NMF model")
     _cohorts = sorted(SAMPLES["cohort"].unique().to_list())
-    cohorts_ms = mo.ui.multiselect(options=_cohorts, value=["BRCA"], label="Cohort heatmaps")
+    cohorts_ms = mo.ui.multiselect(options=_cohorts, value=[], label="Compare cohorts")
     sort_dd = mo.ui.dropdown(
         options=["cancer · CN in view", "cancer · ATAC in view", "cancer · sample"],
         value="cancer · CN in view",
@@ -1713,6 +1737,7 @@ def _(
     cnv,
     cohorts_ms,
     current_view,
+    get_home,
     mo,
     np,
     pl,
@@ -1722,10 +1747,14 @@ def _(
     sort_dd,
     stream_cohort,
 ):
-    # ---- Heatmap rows: selected cohorts in the chosen order. Only parameters and data change in the browser. ----
+    # ---- Heatmap rows: the focus tumor's cohort first, then any compared cohorts, in the chosen order. ----
     _ = resort_btn.value
     _lo, _hi = current_view()
-    rows_df = SAMPLES.filter(pl.col("cohort").is_in(list(cohorts_ms.value or [])))
+    _home = get_home()
+    _cohorts = list(dict.fromkeys([_home, *(cohorts_ms.value or [])]))
+    rows_df = SAMPLES.filter(pl.col("cohort").is_in(_cohorts)).with_columns(
+        (pl.col("cohort") != _home).alias("_away")  # sort key: home cohort rows on top
+    )
     _i0, _i1 = (int(v) for v in np.searchsorted(LIN, [_lo, _hi]))
     row_note = ""
     if sort_dd.value == "cancer · ATAC in view" and 0 < _i1 - _i0 <= COHORT_MAX:
@@ -1736,7 +1765,7 @@ def _(
         _m = {c: float(np.nanmean(np.where(v > -9.99, v, np.nan))) if np.any(v > -9.99) else -99.0
               for c, v in ((c, _blk[c].to_numpy()) for c in rows_df["column"].to_list())}
         rows_df = rows_df.with_columns(pl.col("column").replace_strict(_m, return_dtype=pl.Float64).alias("_k"))
-        rows_df = rows_df.sort(["cohort", "_k"], descending=[False, True])
+        rows_df = rows_df.sort(["_away", "cohort", "_k"], descending=[False, False, True])
         row_note = "rows ordered by mean ATAC z in the view (highest first)"
     elif sort_dd.value in ("cancer · CN in view", "cancer · ATAC in view"):
         _off = pl.col("chrom").replace_strict(cnv.CHROM_OFFSET, return_dtype=pl.Int64)
@@ -1749,12 +1778,12 @@ def _(
             .agg(((pl.col("code").cast(pl.Float64) * pl.col("_len")).sum() / pl.col("_len").sum()).alias("_k"))
         )
         rows_df = rows_df.join(_score, on="biosample", how="left").with_columns(pl.col("_k").fill_null(-1.0))
-        rows_df = rows_df.sort(["cohort", "_k"], descending=[False, True])
+        rows_df = rows_df.sort(["_away", "cohort", "_k"], descending=[False, False, True])
         row_note = "rows ordered by mean copy number in the view (highest first)"
         if sort_dd.value == "cancer · ATAC in view":
             row_note += f"; ATAC ordering needs ≤ {COHORT_MAX:,} cCREs in view"
     else:
-        rows_df = rows_df.sort("cohort", "biosample")
+        rows_df = rows_df.sort("_away", "cohort", "biosample")
         row_note = "rows ordered by sample"
     _atac = []
     for _cohort in rows_df["cohort"].unique(maintain_order=True).to_list():
@@ -1869,7 +1898,6 @@ def _(cnv, go_to, goto_text, html, pl, re, read_genes):
 
 @app.cell
 def _(
-    cohorts_ms,
     compare_model,
     e2g_links,
     e2g_meta,
@@ -1904,7 +1932,7 @@ def _(
         "### Epifolio Genome Workbench "
         "<span style='font-size:0.85rem;font-weight:400;opacity:0.75'>"
         f"— focus <b>{sample16}</b> · {header['sex']}, {header['age']} y · {header['diagnosis']} · "
-        f"normal: {_ref} · ploidy {modal_cn} · heatmaps: {_n} tumors in {', '.join(cohorts_ms.value) or 'no cohort'}</span>"
+        f"normal: {_ref} · ploidy {modal_cn} · heatmaps: {_n} tumors in {', '.join(rows_df['cohort'].unique(maintain_order=True).to_list()) or 'no cohort'}</span>"
         f"<br><span style='font-size:0.74rem;opacity:0.65'>{_model_txt(primary_model, 'Primary')} · "
         f"{_model_txt(compare_model, 'Compare')} · {_e2g} · {row_note}</span>"
     )
