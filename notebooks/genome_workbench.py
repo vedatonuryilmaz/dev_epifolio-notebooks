@@ -273,19 +273,34 @@ def _(CATV1, ENCODE, TCGA_BW, cnv, functools, gzip, io, json, mo, pl, urlreq):
     def resolve_bigwigs(biosample: str, encff: str | None) -> dict:
         """Streamable signal bigWigs for a focus tumor, as browser parameter values: its TCGA ATAC
         replicates and its matched ENCODE normal (the payload's fold-change file, direct S3 URL).
-        A missing replicate or normal repeats the first replicate's URL, which the track filters out."""
+        Every key is always present; a missing file is "", which empties its track."""
         p = biosample.split("-")
-        files = _tcga_bw_index().get(f"{p[0]}-{p[-2]}-{p[-1]}", [])
-        if not files:
-            return {}
-        t = [f"{TCGA_BW}/{f}" for f in files]
+        t = [f"{TCGA_BW}/{f}" for f in _tcga_bw_index().get(f"{p[0]}-{p[-2]}-{p[-1]}", [])]
         normal = None
         if encff:
             hits = _encode_json(f"/search/?type=File&accession={encff}&field=cloud_metadata.url&format=json").get("@graph", [])
             normal = (hits[0].get("cloud_metadata") or {}).get("url") if hits else None
-        return {"tumorBw1": t[0], "tumorBw2": t[1] if len(t) > 1 else t[0], "normalBw": normal or t[0]}
+        return {"tumorBw1": t[0] if t else "", "tumorBw2": t[1] if len(t) > 1 else "", "normalBw": normal or ""}
 
-    return read_catv1_meta, resolve_bigwigs, resolve_e2g, resolve_model
+    def model_urls(primary: dict | None, compare: dict | None) -> dict:
+        """Sequence-model track URLs as browser parameter values. Every key is always present, so a
+        model without a file (or one that failed to resolve) empties its track instead of leaving
+        the previous model's."""
+        p, c = primary or {}, compare or {}
+        return {
+            "predUrl": p.get("pred") or "",
+            "contribUrl": p.get("contrib") or "",
+            "motifUrl": p.get("motifs") or "",
+            "cmpUrl": c.get("contrib") or "",
+        }
+
+    return (
+        model_urls,
+        read_catv1_meta,
+        resolve_bigwigs,
+        resolve_e2g,
+        resolve_model,
+    )
 
 
 @app.cell
@@ -490,10 +505,14 @@ def _(
         BASE = read_ccre_base()
         LIN = BASE["lin"].to_numpy()
         COHORT_CN = read_cohort_cn()
+        # The focus view is built on a tumor's own copy number, so only tumors with a profile can be
+        # the focus. Tumors without one still appear in the cohort ATAC heatmap.
+        FOCUSABLE = SAMPLES.filter(pl.col("biosample").is_in(COHORT_CN["biosample"].unique().implode()))
     return (
         BASE,
         COHORT_CN,
         DETAIL,
+        FOCUSABLE,
         LIN,
         SAMPLES,
         focus_cn,
@@ -511,75 +530,72 @@ def _(
     CELL_LINE_CATV1,
     DETAIL,
     FALLBACK_COMPARE,
+    FOCUSABLE,
     SAMPLES,
     mo,
+    model_urls,
     pl,
     read_catv1_meta,
     resolve_bigwigs,
     resolve_model,
 ):
     # ---- Initial focus tumor and its tissue-matched sequence models (spec defaults only) ----
-    _first = SAMPLES.filter((pl.col("cohort") == "BRCA") & pl.col("biosample").map_elements(lambda b: bool(DETAIL.healthy.get(b)), return_dtype=pl.Boolean))
-    INITIAL_FOCUS = (_first if _first.height else SAMPLES).row(0, named=True)["biosample"]
+    _first = FOCUSABLE.filter((pl.col("cohort") == "BRCA") & pl.col("biosample").map_elements(lambda b: bool(DETAIL.healthy.get(b)), return_dtype=pl.Boolean))
+    INITIAL_FOCUS = (_first if _first.height else FOCUSABLE).row(0, named=True)["biosample"]
     _catv1_ids = set(read_catv1_meta()["experiment_accession"].to_list())
 
-    def default_models(biosample: str) -> tuple[str, str]:
-        """Matched-normal CATv1 experiment (the Epifolio ENCODE normal) and a cancer cell-line comparison."""
+    def default_models(biosample: str) -> tuple[str, str | None]:
+        """Matched-normal CATv1 experiment (the Epifolio ENCODE normal) and a cancer cell-line comparison.
+        With no matched normal the cell line becomes the primary; with nothing different left to
+        compare against, there is no compare model (its track is left empty)."""
         h = DETAIL.healthy.get(biosample)
         cohort = biosample.split("-", 1)[0].rstrip("x")
         primary = h[2:] if h and h[2:] in _catv1_ids else CELL_LINE_CATV1.get(cohort, FALLBACK_COMPARE)
         compare = CELL_LINE_CATV1.get(cohort, FALLBACK_COMPARE)
         if compare == primary:
-            compare = FALLBACK_COMPARE
+            compare = FALLBACK_COMPARE if primary != FALLBACK_COMPARE else None
         return primary, compare
 
     with mo.status.spinner(title="Resolving CATv1 → ENCODE ChromBPNet tracks…"):
         _p, _c = default_models(INITIAL_FOCUS)
-        INITIAL_URLS = {}
-        for _key, _exp in (("p", _p), ("c", _c)):
+        _models = []
+        for _exp in (_p, _c):
             try:
-                _m = resolve_model(_exp) or {}
+                _models.append(resolve_model(_exp) if _exp else None)
             except Exception:
-                _m = {}
-            INITIAL_URLS[_key] = _m
+                _models.append(None)
+        INITIAL_URLS = model_urls(*_models)
         try:
             _encff = SAMPLES.filter(pl.col("biosample") == INITIAL_FOCUS)["encode_encff"].first()
-            INITIAL_URLS["bw"] = resolve_bigwigs(INITIAL_FOCUS, _encff)
+            INITIAL_URLS |= resolve_bigwigs(INITIAL_FOCUS, _encff)
         except Exception:
-            INITIAL_URLS["bw"] = {}
+            INITIAL_URLS |= {"tumorBw1": "", "tumorBw2": "", "normalBw": ""}
     return INITIAL_FOCUS, INITIAL_URLS, default_models
 
 
 @app.cell
-def _(INITIAL_FOCUS, SAMPLES, mo):
+def _(FOCUSABLE, INITIAL_FOCUS, mo):
     # Cross-cell state. The browser writes these from its callbacks; it never reads them,
     # so the browser cell itself is never re-run by them.
     # Self-loops: the focus dropdowns set focus and must re-run to refresh their own options.
     get_focus, _set_focus = mo.state(INITIAL_FOCUS, allow_self_loops=True)
-    _cohort_of = dict(SAMPLES.select("biosample", "cohort").iter_rows())
+    _cohort_of = dict(FOCUSABLE.select("biosample", "cohort").iter_rows())
     # Home cohort = the focus tumor's cohort; changes only when the cohort does, so the heatmaps
     # are not re-sorted or re-streamed when switching patients within a cohort.
     get_home, _set_home = mo.state(_cohort_of[INITIAL_FOCUS])
     get_sel, set_sel = mo.state(None)
     get_stream, set_stream = mo.state("")
     get_view, set_view = mo.state(None)  # last settled view; written once per gesture, not per frame
-    # Plain mutable store shared by the browser callbacks and the push cells below.
-    STATE: dict = {
-        "view": None, "focus_loaded": None, "cohort_key": None, "rows": [], "atac_rows": [],
-        "focus": INITIAL_FOCUS, "home": _cohort_of[INITIAL_FOCUS],
-    }
 
     def set_focus(biosample):
-        if biosample == STATE["focus"]:  # re-clicking the focus row is a no-op
+        # Re-clicking the focus row is a no-op; a tumor without a copy-number profile cannot be the focus.
+        if biosample == get_focus() or biosample not in _cohort_of:
             return
-        STATE["focus"] = biosample
-        if _cohort_of[biosample] != STATE["home"]:
-            STATE["home"] = _cohort_of[biosample]
-            _set_home(STATE["home"])
+        if _cohort_of[biosample] != get_home():
+            _set_home(_cohort_of[biosample])
         _set_focus(biosample)
 
     return (
-        STATE,
         get_focus,
         get_home,
         get_sel,
@@ -779,17 +795,20 @@ def _(
         },
     }
 
-    def bw_track(name, label, height, url_param, hide_expr, colour, tip):
+    def url_of(param):
+        # A track's file URL from a parameter. An empty URL becomes an empty URL list, which GenomeSpy
+        # loads as no data; a "" URL would be resolved against the page and fail.
+        return {"expr": f"{param} || []"}
+
+    def bw_track(name, label, height, url_param, colour, tip):
         # A signal bigWig streamed by the browser: GenomeSpy reads only the visible window, from the zoom
         # level that fits it. Drawn as solid bars from zero, one per stored bin (a step histogram, as in
         # IGV/UCSC): the files hold values on fixed bins, so nothing is interpolated between them.
-        # A file whose URL repeats the first tumor replicate's has no file of its own and is filtered out.
         return {
             "name": name,
             "height": height,
             "title": title(label),
-            "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 2}},
-            "transform": [{"type": "filter", "expr": hide_expr}] if hide_expr else [],
+            "data": {"lazy": {"type": "bigwig", "url": url_of(url_param), "pixelsPerBin": 2}},
             "mark": {"type": "rect", "minWidth": 0.5, "color": colour},
             "encoding": {
                 "x": X(),
@@ -807,7 +826,6 @@ def _(
         "Focus tumor – TCGA ATAC, normalized Tn5 insertions (100-bp bins) · replicate T1",
         48,
         "tumorBw1",
-        None,
         "#1e293b",
         _tumor_tip,
     )
@@ -817,7 +835,6 @@ def _(
         "Focus tumor – replicate T2 (empty when the tumor has one replicate)",
         48,
         "tumorBw2",
-        "tumorBw2 != tumorBw1",
         "#1e293b",
         _tumor_tip,
     )
@@ -826,7 +843,6 @@ def _(
         "Matched ENCODE normal – ATAC fold change",
         44,
         "normalBw",
-        "normalBw != tumorBw1",
         "#64748b",
         "Normal ATAC fold change",
     )
@@ -1022,7 +1038,7 @@ def _(
         "name": "pred",
         "height": 30,
         "title": title("Primary sequence model - predicted accessibility"),
-        "data": {"lazy": {"type": "bigwig", "url": {"expr": "predUrl"}, "pixelsPerBin": 2}},
+        "data": {"lazy": {"type": "bigwig", "url": url_of("predUrl"), "pixelsPerBin": 2}},
         "mark": {"type": "rect", "minWidth": 0.5, "color": "#7c3aed"},
         "encoding": {
             "x": X(),
@@ -1051,7 +1067,7 @@ def _(
                 },
                 {
                     "opacity": _bars,
-                    "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 1}},
+                    "data": {"lazy": {"type": "bigwig", "url": url_of(url_param), "pixelsPerBin": 1}},
                     "mark": {"type": "rect", "minWidth": 0.5, "color": colour},
                     "encoding": {
                         "x": X(),
@@ -1071,7 +1087,7 @@ def _(
                         {
                             "type": "coordinateLookup",
                             "from": {
-                                "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 1}},
+                                "data": {"lazy": {"type": "bigwig", "url": url_of(url_param), "pixelsPerBin": 1}},
                                 "transform": [{"type": "formula", "expr": "datum.start", "as": "pos"}],
                             },
                             "key": ["chrom", "pos"],
@@ -1101,7 +1117,7 @@ def _(
         "name": "motifs",
         "height": 20,
         "title": title("Primary model - TF motif hits"),
-        "data": {"lazy": {"type": "bigbed", "url": {"expr": "motifUrl"}}},
+        "data": {"lazy": {"type": "bigbed", "url": url_of("motifUrl")}},
         "encoding": {"x": X("chromStart", axis={"title": None}), "x2": X2("chromEnd")},
         "layer": [
             {
@@ -1115,7 +1131,6 @@ def _(
         ],
     }
 
-    _p, _c, _bw = INITIAL_URLS["p"], INITIAL_URLS["c"], INITIAL_URLS["bw"]
     _params = [
         {"name": "nav"},
         # Browser-only display controls (rendered by GenomeSpy; no Python round trip).
@@ -1132,13 +1147,8 @@ def _(
         {"name": "cohortRows", "expr": "split(cohortKey, '|')"},
         {"name": "atacRows", "expr": "split(atacKey, '|')"},
         {"name": "focusLab", "value": ""},
-        {"name": "predUrl", "value": _p.get("pred") or ""},
-        {"name": "contribUrl", "value": _p.get("contrib") or ""},
-        {"name": "motifUrl", "value": _p.get("motifs") or ""},
-        {"name": "cmpUrl", "value": _c.get("contrib") or ""},
-        {"name": "tumorBw1", "value": _bw.get("tumorBw1") or ""},
-        {"name": "tumorBw2", "value": _bw.get("tumorBw2") or ""},
-        {"name": "normalBw", "value": _bw.get("normalBw") or ""},
+        # Track URLs (predUrl, contribUrl, motifUrl, cmpUrl, tumorBw1, tumorBw2, normalBw); "" = no file.
+        *({"name": k, "value": v} for k, v in INITIAL_URLS.items()),
     ]
     # Genes -> rE2G links -> cCREs -> focus tumor CN + ATAC vs matched normal -> NMF loadings ->
     # sequence-model tracks -> cohort ATAC heatmap -> cohort copy number.
@@ -1177,7 +1187,6 @@ def _(
     PROGRAMS,
     SAMPLES,
     SETTLE_S,
-    STATE: dict,
     cnv,
     gs,
     mo,
@@ -1251,29 +1260,49 @@ def _(
                 return c, int(x - cnv.CHROM_OFFSET[c])
         return "chr1", int(x)
 
+    _EMPTY = {
+        "ccres": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "class": pl.String, "tumor_z": pl.Float32, "healthy_z": pl.Float32, "copy_number": pl.String, "nmf": pl.String, "w": pl.Float32}),
+        "nmf_stack": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "nmf": pl.String, "weight": pl.Float32, "y0": pl.Float32, "y1": pl.Float32, "rank": pl.Int8}),
+        "links": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "tss": pl.Int32, "gene": pl.String, "score": pl.Float32, "cell": pl.String, "source": pl.String}),
+        "genes": _genes.head(0).drop("lin", "length"),
+        "cohort_atac": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "cCRE": pl.String, "label": pl.String, "z": pl.Float32}),
+    }
+
+    # What each streamer last pushed: the inputs it pushed from and the window they cover. Private to
+    # this cell; a streamer re-pushes when its inputs are different objects or the view leaves the window.
+    _pushed = {"focus": None, "cohort": None}
+
+    def _covered(key, inputs, lo, hi) -> bool:
+        last = _pushed[key]
+        return (
+            last is not None
+            and len(last[0]) == len(inputs)
+            and all(a is b for a, b in zip(last[0], inputs))
+            and lo >= last[1][0]
+            and hi <= last[1][1]
+        )
+
     # ---- Focus tumor: per-cCRE detail, stacked loadings, links and genes for the visible window ----
-    def stream_focus(lo: float, hi: float, force: bool = False) -> None:
-        frame, W = STATE.get("frame"), STATE.get("W")
-        if frame is None or W is None:
-            return
+    def stream_focus(lo: float, hi: float, frame, W, dom_label, wdom, links) -> None:
+        """Push the focus tumor's detail tracks for [lo, hi]. ``links`` is the tissue's sorted rE2G
+        table (with a ``lin`` column) or None."""
         i0, i1 = (int(v) for v in np.searchsorted(LIN, [lo, hi]))
         if i1 - i0 > DETAIL_MAX:
-            if STATE.get("focus_loaded") is not None:
-                for _n in ("ccres", "nmf_stack", "links"):
-                    push(_n, STATE["empty"][_n])
-                push("genes", _genes.head(0).drop("lin", "length"))
-                STATE["focus_loaded"] = None
+            if _pushed["focus"] is not None:
+                for _n in ("ccres", "nmf_stack", "links", "genes"):
+                    push(_n, _EMPTY[_n])
+                _pushed["focus"] = None
             return
-        got = STATE.get("focus_loaded")
-        if not force and got is not None and lo >= got[0] and hi <= got[1]:
+        inputs = (frame, W, dom_label, wdom, links)
+        if _covered("focus", inputs, lo, hi):
             return
         pad = hi - lo
         j0, j1 = (int(v) for v in np.searchsorted(LIN, [lo - pad, hi + pad]))
         if j1 - j0 > 2 * DETAIL_MAX:
             j0, j1, pad = i0, i1, 0
         sl = frame.slice(j0, j1 - j0)
-        dom = STATE["dom_label"].slice(j0, j1 - j0).fill_null("none")
-        wd = STATE["wdom"][j0:j1]
+        dom = dom_label.slice(j0, j1 - j0).fill_null("none")
+        wd = wdom[j0:j1]
         push(
             "ccres",
             sl.select(
@@ -1314,13 +1343,14 @@ def _(
             ),
         )
         a, b = float(LIN[j0]) if j0 < len(LIN) else lo, float(LIN[j1 - 1]) if j1 > 0 else hi
-        links = STATE.get("links_all")
         if links is not None and links.height:
-            k0, k1 = np.searchsorted(STATE["links_lin"], [a - 1e6, b + 1e6])
+            k0, k1 = np.searchsorted(links["lin"].to_numpy(), [a - 1e6, b + 1e6])
             push("links", links.slice(int(k0), int(k1 - k0)).drop("lin"))
+        else:
+            push("links", _EMPTY["links"])  # this tissue has no links: clear the previous tissue's
         g0, g1 = np.searchsorted(_genes_lin, [lo - pad - 2_000_000, hi + pad])
         push("genes", _genes.slice(int(g0), int(g1 - g0)).drop("lin", "length"))
-        STATE["focus_loaded"] = (a, b)
+        _pushed["focus"] = (inputs, (a, b))
 
     # ---- Cohort ATAC heatmap: every selected tumor + matched normals, per cCRE, for the visible window ----
     _stream_msg = {"v": None}
@@ -1331,24 +1361,25 @@ def _(
             _stream_msg["v"] = msg
             set_stream(msg)
 
-    def stream_cohort(lo: float, hi: float, force: bool = False) -> None:
-        rows = STATE.get("atac_cols") or []
+    def stream_cohort(lo: float, hi: float, rows: list) -> None:
+        """Push the cohort ATAC heatmap for [lo, hi]. ``rows`` are (label, column, kind, biosample)."""
         i0, i1 = (int(v) for v in np.searchsorted(LIN, [lo, hi]))
         budget = COHORT_CELLS // max(1, len(rows))  # cCREs per push for this many samples
         limit = min(COHORT_MAX, budget)
         if i1 - i0 > limit or i1 <= i0 or not rows:
-            if STATE.get("cohort_key") is not None:
-                push("cohort_atac", STATE["empty"]["cohort_atac"])
-                STATE["cohort_key"] = None
+            if _pushed["cohort"] is not None:
+                push("cohort_atac", _EMPTY["cohort_atac"])
+                _pushed["cohort"] = None
             # No live counts here: the text changes only when the limit or the row set does.
-            _notify(
-                f"Cohort ATAC heatmap: zoom to ≤ {limit:,} cCREs to stream {len(rows)} samples."
-                if rows
-                else "Cohort ATAC heatmap: pick at least one cohort."
-            )
+            if not rows:
+                _notify("Cohort ATAC heatmap: pick at least one cohort.")
+            elif i1 <= i0:
+                _notify("Cohort ATAC heatmap: no cCREs in view.")
+            else:
+                _notify(f"Cohort ATAC heatmap: zoom to ≤ {limit:,} cCREs to stream {len(rows)} samples.")
             return
-        got = STATE.get("cohort_key")
-        if not force and got is not None and i0 >= got[0] and i1 <= got[1]:
+        # The cohort window is kept in detail-row indices, not genome coordinates.
+        if _covered("cohort", (rows,), i0, i1):
             return
         pad = min((i1 - i0) // 4, (budget - (i1 - i0)) // 2)
         j0, j1 = max(0, i0 - pad), min(len(LIN), i1 + pad)
@@ -1376,24 +1407,20 @@ def _(
                 }
             ),
         )
-        STATE["cohort_key"] = (j0, j1)
+        _pushed["cohort"] = ((rows,), (j0, j1))
         _notify(f"Cohort ATAC heatmap: {j1 - j0:,} cCREs × {len(rows)} samples streamed.")
 
-    STATE["empty"] = {
-        "ccres": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "class": pl.String, "tumor_z": pl.Float32, "healthy_z": pl.Float32, "copy_number": pl.String, "nmf": pl.String, "w": pl.Float32}),
-        "nmf_stack": pl.DataFrame(schema={"cCRE": pl.String, "chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "nmf": pl.String, "weight": pl.Float32, "y0": pl.Float32, "y1": pl.Float32, "rank": pl.Int8}),
-        "links": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "mid": pl.Int32, "tss": pl.Int32, "gene": pl.String, "score": pl.Float32, "cell": pl.String, "source": pl.String}),
-        "cohort_atac": pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int32, "end": pl.Int32, "cCRE": pl.String, "label": pl.String, "z": pl.Float32}),
+    # The latest view, written by the browser on every frame (the settled one also goes to get_view).
+    _c0 = BROWSER_SPEC["vconcat"][1]["vconcat"][0]["encoding"]["x"]["scale"]["domain"]["initial"]
+    _view = {
+        "latest": (
+            float(cnv.CHROM_OFFSET[_c0[0]["chrom"]] + _c0[0]["pos"]),
+            float(cnv.CHROM_OFFSET[_c0[1]["chrom"]] + _c0[1]["pos"]),
+        )
     }
 
     def current_view() -> tuple[float, float]:
-        return STATE.get("view") or STATE["initial_view"]
-
-    _c0 = BROWSER_SPEC["vconcat"][1]["vconcat"][0]["encoding"]["x"]["scale"]["domain"]["initial"]
-    STATE["initial_view"] = (
-        float(cnv.CHROM_OFFSET[_c0[0]["chrom"]] + _c0[0]["pos"]),
-        float(cnv.CHROM_OFFSET[_c0[1]["chrom"]] + _c0[1]["pos"]),
-    )
+        return _view["latest"]
 
     def interval_of(v):
         # Interval selections arrive as {"type": "interval", "intervals": {"x": [lo, hi]}}.
@@ -1447,7 +1474,7 @@ def _(
             iv = interval_of(vals["nav"]) or (0.0, float(cnv.GENOME_LEN))
             if iv != _last["nav"]:
                 _last["nav"] = iv
-                STATE["view"] = iv
+                _view["latest"] = iv
                 _settle_later(view=iv)
         if "sel" in vals:
             iv = interval_of(vals["sel"])
@@ -1462,18 +1489,26 @@ def _(
         if d.get("label") in _biosample_of:
             set_focus(_biosample_of[d["label"]])  # a row of a cohort heatmap
             return
-        if not d.get("chrom") or d.get("start") is None:
+        # BED-style tracks (motif hits, cytobands) use chromStart / chromEnd.
+        start = d.get("chromStart", d.get("start"))
+        end = d.get("chromEnd", d.get("end", start))
+        off = cnv.CHROM_OFFSET.get(d.get("chrom"))
+        if off is None or start is None:
             return
-        off = cnv.CHROM_OFFSET.get(d["chrom"])
-        if off is None:
-            return
-        lo = off + int(d.get("chromStart", d["start"]))
-        hi = off + int(d.get("chromEnd", d.get("end", d["start"])))
+        lo, hi = float(off + int(start)), float(off + int(end))
         if "source" in d:
-            set_sel((float(lo), float(hi), f"clicked {d['source']} element → {d.get('gene')}"))
+            set_sel((lo, hi, f"clicked {d['source']} element → {d.get('gene')}"))
             return
-        kind = "cCRE" if "class" in d else "CN segment" if "n_ccres" in d and "tumor_z" not in d else "genome bin" if "n_ccres" in d else "region"
-        set_sel((float(lo), float(hi), f"clicked {kind}"))
+        # Genome bins carry n_ccres and tumor_z (and class "none"); CN segments carry n_ccres only.
+        kind = (
+            "genome bin" if "n_ccres" in d and "tumor_z" in d
+            else "CN segment" if "n_ccres" in d
+            else "cCRE" if "class" in d
+            else "cytoband" if "gieStain" in d
+            else "motif hit" if "chromStart" in d
+            else "region"
+        )
+        set_sel((lo, hi, f"clicked {kind}"))
 
     browser.observe(_on_params, names=["parameter_values"])
     browser.observe(_on_click, names=["click_revision"])
@@ -1486,15 +1521,6 @@ def _(
         stream_cohort,
         stream_focus,
     )
-
-
-@app.cell
-def _(current_view, get_view, stream_cohort, stream_focus):
-    # ---- Stream the visible window once a pan / zoom has settled ----
-    if get_view() is not None:
-        stream_focus(*current_view())
-        stream_cohort(*current_view())
-    return
 
 
 @app.cell
@@ -1515,29 +1541,29 @@ def _(MODELS, PRESETS, SAMPLES, mo):
 
 
 @app.cell
-def _(SAMPLES, get_focus, mo, pl, set_focus):
+def _(FOCUSABLE, get_focus, mo, pl, set_focus):
     # ---- Focus tumor: cancer -> patient -> aliquot. Clicking a heatmap row also sets it. ----
     _focus = get_focus()
-    _row = SAMPLES.filter(pl.col("biosample") == _focus).row(0, named=True)
-    _by_cancer = SAMPLES.filter(pl.col("cohort") == _row["cohort"])
+    _row = FOCUSABLE.filter(pl.col("biosample") == _focus).row(0, named=True)
+    _by_cancer = FOCUSABLE.filter(pl.col("cohort") == _row["cohort"])
     _patients = _by_cancer["patient_id"].unique(maintain_order=True).to_list()
 
     def _first_of(df):
         return df.row(0, named=True)["biosample"]
 
     focus_cancer_dd = mo.ui.dropdown(
-        options=sorted(SAMPLES["cohort"].unique().to_list()),
+        options=sorted(FOCUSABLE["cohort"].unique().to_list()),
         value=_row["cohort"],
         label="Focus cancer",
         searchable=True,
-        on_change=lambda c: set_focus(_first_of(SAMPLES.filter(pl.col("cohort") == c))),
+        on_change=lambda c: set_focus(_first_of(FOCUSABLE.filter(pl.col("cohort") == c))),
     )
     focus_patient_dd = mo.ui.dropdown(
         options={p.split("-", 1)[1]: p for p in _patients},
         value=_row["patient_id"].split("-", 1)[1],
         label=f"Patient ({len(_patients)})",
         searchable=True,
-        on_change=lambda p: set_focus(_first_of(SAMPLES.filter(pl.col("patient_id") == p))),
+        on_change=lambda p: set_focus(_first_of(FOCUSABLE.filter(pl.col("patient_id") == p))),
     )
     _aliquots = _by_cancer.filter(pl.col("patient_id") == _row["patient_id"])["biosample"].to_list()
     focus_aliquot_dd = mo.ui.dropdown(
@@ -1632,21 +1658,16 @@ def _(MODELS, PROGRAMS, mo, model_dd, np, pl, read_w):
 @app.cell
 def _(
     NO_READ,
-    STATE: dict,
-    W,
     cn_segments,
-    current_view,
     dom_label,
     frame,
     modal_cn,
     pl,
     push,
     read_genes,
-    stream_focus,
     wdom,
 ):
-    # ---- Genome-wide bins (drawn when zoomed out) and per-cCRE detail for the current window ----
-    STATE.update(frame=frame, W=W, dom_label=dom_label, wdom=wdom)
+    # ---- Genome-wide bins (drawn when zoomed out) ----
     _ok = pl.col("tumor_z") > NO_READ
     overview_bins = (
         frame.select("x_bin", "chrom", "start", "end", "tumor_z", "healthy_z", "copy_number_code")
@@ -1676,7 +1697,6 @@ def _(
         .sort("x_bin")
     )
     push("bins", overview_bins)
-    stream_focus(*current_view(), force=True)
 
     # Focal events relative to this tumor's ploidy (navigation shortcuts).
     def _genes_in(chrom, start, end, k=3):
@@ -1707,16 +1727,7 @@ def _(
 
 
 @app.cell
-def _(
-    STATE: dict,
-    cnv,
-    current_view,
-    header,
-    mo,
-    pl,
-    resolve_e2g,
-    stream_focus,
-):
+def _(cnv, header, mo, pl, resolve_e2g):
     # ---- Enhancer -> gene links for the focus tumor's tissue (ENCODE-rE2G) ----
     _tissue = header.get("encode_tissue")
     with mo.status.spinner(title="Resolving enhancer–gene links for this tissue…"):
@@ -1724,12 +1735,14 @@ def _(
             e2g_meta, e2g_links = resolve_e2g(_tissue) if _tissue else (None, None)
         except Exception as _e:
             e2g_meta, e2g_links = {"error": str(_e)}, None
+    # The links track's table: genome-sorted, with a genome-linear "lin" column; None for no links.
+    links_track = None
     _cols = ["chrom", "start", "end", "mid", "tss", "gene", "score", "cell", "source"]
     _parts = []
     if e2g_links is not None:
         _parts.append(e2g_links.with_columns(pl.lit(str(_tissue or "")).alias("cell"), pl.lit("ENCODE-rE2G").alias("source")))
     if _parts:
-        _all = (
+        links_track = (
             pl.concat([p.select("chrom", "start", "end", "tss", "gene", pl.col("score").cast(pl.Float32), "cell", "source") for p in _parts])
             .with_columns(((pl.col("start") + pl.col("end")) // 2).alias("mid"))
             .with_columns(
@@ -1739,11 +1752,7 @@ def _(
             .sort("lin")
             .select(_cols + ["lin"])
         )
-        STATE["links_all"], STATE["links_lin"] = _all, _all["lin"].to_numpy()
-    else:
-        STATE["links_all"] = None
-    stream_focus(*current_view(), force=True)
-    return e2g_links, e2g_meta
+    return e2g_links, e2g_meta, links_track
 
 
 @app.cell
@@ -1754,7 +1763,6 @@ def _(
     DETAIL,
     LIN,
     SAMPLES,
-    STATE: dict,
     cnv,
     cohorts_ms,
     current_view,
@@ -1766,7 +1774,6 @@ def _(
     resort_btn,
     set_params,
     sort_dd,
-    stream_cohort,
 ):
     # ---- Heatmap rows: the focus tumor's cohort first, then any compared cohorts, in the chosen order. ----
     _ = resort_btn.value
@@ -1806,7 +1813,7 @@ def _(
     else:
         rows_df = rows_df.sort("_away", "cohort", "biosample")
         row_note = "rows ordered by sample"
-    _atac = []
+    atac_rows = []  # cohort ATAC heatmap rows: (label, column, kind, biosample)
     for _cohort in rows_df["cohort"].unique(maintain_order=True).to_list():
         _sub = rows_df.filter(pl.col("cohort") == _cohort)
         _normals = {
@@ -1817,13 +1824,36 @@ def _(
         for _h, _tissue in _normals.items():
             # Labels are row keys: add the accession when a cohort has several normals of one tissue.
             _acc = f" {_h[2:]}" if _tissues.count(_tissue) > 1 else ""
-            _atac.append((f"normal {_cohort}: {_tissue}{_acc}", _h, "normal", ""))
-        _atac += [(r["label"], r["column"], "tumor", r["biosample"]) for r in _sub.iter_rows(named=True)]
-    STATE["atac_cols"] = _atac
-    set_params(cohortKey="|".join(rows_df["label"]), atacKey="|".join(a[0] for a in _atac))
+            atac_rows.append((f"normal {_cohort}: {_tissue}{_acc}", _h, "normal", ""))
+        atac_rows += [(r["label"], r["column"], "tumor", r["biosample"]) for r in _sub.iter_rows(named=True)]
+    set_params(cohortKey="|".join(rows_df["label"]), atacKey="|".join(a[0] for a in atac_rows))
+    return atac_rows, row_note, rows_df
+
+
+@app.cell
+def _(
+    W,
+    current_view,
+    dom_label,
+    frame,
+    get_view,
+    links_track,
+    stream_focus,
+    wdom,
+):
+    # ---- Stream the focus tumor's detail tracks: when the view settles or any of their inputs change ----
+    get_view()
+    stream_focus(*current_view(), frame=frame, W=W, dom_label=dom_label, wdom=wdom, links=links_track)
+    return
+
+
+@app.cell
+def _(atac_rows, current_view, get_view, mo, stream_cohort):
+    # ---- Stream the cohort ATAC heatmap: when the view settles or the rows change ----
+    get_view()
     with mo.status.spinner(title="Streaming cohort ATAC for the current view…"):
-        stream_cohort(_lo, _hi, force=True)
-    return row_note, rows_df
+        stream_cohort(*current_view(), atac_rows)
+    return
 
 
 @app.cell
@@ -1842,7 +1872,7 @@ def _(default_models, focus, mo, read_catv1_meta):
 
 
 @app.cell
-def _(compare_dd, mo, primary_dd, resolve_model, set_params):
+def _(compare_dd, mo, model_urls, primary_dd, resolve_model, set_params):
     # Swapping a model rewrites three URL parameters; GenomeSpy streams the new bigWig/bigBed in place.
     with mo.status.spinner(title="Resolving CATv1 → ENCODE ChromBPNet files…"):
         try:
@@ -1853,10 +1883,7 @@ def _(compare_dd, mo, primary_dd, resolve_model, set_params):
             compare_model = resolve_model(compare_dd.value) if compare_dd.value else None
         except Exception as _e:
             compare_model = {"error": str(_e)}
-    _pm, _cm = primary_model or {}, compare_model or {}
-    _upd = {k: v for k, v in (("predUrl", _pm.get("pred")), ("contribUrl", _pm.get("contrib")), ("motifUrl", _pm.get("motifs")), ("cmpUrl", _cm.get("contrib"))) if v}
-    if _upd:
-        set_params(**_upd)
+    set_params(**model_urls(primary_model, compare_model))
     return compare_model, primary_model
 
 
@@ -2056,13 +2083,20 @@ def _(BLOCK, DETAIL, LIN, TABLE_MAX, np, pl, read_block, rows_df):
         i0, i1 = (int(x) for x in np.searchsorted(LIN, [lo, hi + 1]))
         return i0, min(i1, i0 + TABLE_MAX), i1 - i0
 
-    return cohort_matrix, sel_rows
+    def chrom_extents(rows: pl.DataFrame) -> pl.DataFrame:
+        # A selection can span chromosomes: one (chrom, lo, hi) span per chromosome it touches.
+        return rows.group_by("chrom", maintain_order=True).agg(
+            pl.col("start").min().alias("_lo"), pl.col("end").max().alias("_hi")
+        )
+
+    return chrom_extents, cohort_matrix, sel_rows
 
 
 @app.cell
 def _(
     PROGRAMS,
     W,
+    chrom_extents,
     cnv,
     cohort_matrix,
     dom_label,
@@ -2123,9 +2157,12 @@ def _(
             def _overlap(src, label):
                 if src is None or _rows.height == 0:
                     return None
-                sub = src.filter(pl.col("chrom") == _rows["chrom"][0]).filter(
-                    (pl.col("end") > _rows["start"].min()) & (pl.col("start") < _rows["end"].max())
-                ).rename({"chrom": "c2", "start": "s2", "end": "e2"})
+                sub = (
+                    src.join(chrom_extents(_rows), on="chrom")
+                    .filter((pl.col("end") > pl.col("_lo")) & (pl.col("start") < pl.col("_hi")))
+                    .drop("_lo", "_hi")
+                    .rename({"chrom": "c2", "start": "s2", "end": "e2"})
+                )
                 if sub.height == 0:
                     return None
                 return (
@@ -2184,6 +2221,7 @@ def _(
 def _(
     CN_LEVELS,
     COHORT_CN,
+    chrom_extents,
     cnv,
     cohort_matrix,
     frame,
@@ -2206,18 +2244,18 @@ def _(
             _i0, _j1, _n = sel_rows(_sel)
             _cols, _mat, _ = cohort_matrix(_i0, _j1)
             _rows = frame.slice(_i0, _j1 - _i0)
-            _chrom = _rows["chrom"][0] if _rows.height else None
             # Copy number of each tumor at each selected cCRE, from the cohort's segments.
+            _chroms = _rows["chrom"].to_numpy()
             _starts = _rows["start"].to_numpy()
             _cn = np.full(_mat.shape, 7, dtype=np.int8)
-            _segs = COHORT_CN.filter(
-                (pl.col("chrom") == _chrom) & (pl.col("end") >= int(_starts.min(initial=0))) & (pl.col("start") <= int(_rows["end"].max() or 0))
+            _segs = COHORT_CN.join(chrom_extents(_rows), on="chrom").filter(
+                (pl.col("end") >= pl.col("_lo")) & (pl.col("start") <= pl.col("_hi"))
             )
             _bidx = {b: i for i, b in enumerate(rows_df["biosample"].to_list())}
             for _r in _segs.iter_rows(named=True):
                 _k = _bidx.get(_r["biosample"])
                 if _k is not None:
-                    _m = (_starts >= _r["start"]) & (_starts <= _r["end"])
+                    _m = (_chroms == _r["chrom"]) & (_starts >= _r["start"]) & (_starts <= _r["end"])
                     _cn[_k, _m] = _r["code"]
             _long = pl.DataFrame(
                 {
