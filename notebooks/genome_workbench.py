@@ -779,62 +779,56 @@ def _(
         },
     }
 
-    def bw_track(name, label, height, reps):
-        # Signal bigWigs streamed by the browser: GenomeSpy reads only the visible window, from the zoom
-        # level that fits it. Drawn like a profile: each bin shaded down to zero, plus a line joining
-        # neighbouring bins (GenomeSpy has no line mark, so a window transform pairs each bin with the next;
-        # bins that do not abut get a zero-length segment, so gaps are not bridged).
-        # A replicate whose URL repeats the first replicate's has no file of its own and is filtered out.
-        layers = []
-        for url_param, hide_expr, line, dash, tip in reps:
-            steps = ([{"type": "filter", "expr": hide_expr}] if hide_expr else []) + [
-                {"type": "formula", "expr": "(datum.start + datum.end) / 2", "as": "_x"},
-                {"type": "window", "groupby": ["chrom"], "sort": {"field": "start"}, "ops": ["lead", "lead", "lead"], "fields": ["_x", "score", "start"], "as": ["_xn", "_sn", "_stn"]},
-                {"type": "formula", "expr": "isValid(datum._xn) && datum._stn <= datum.end", "as": "_joined"},
-                {"type": "formula", "expr": "datum._joined ? datum._xn : datum._x", "as": "_x2"},
-                {"type": "formula", "expr": "datum._joined ? datum._sn : datum.score", "as": "_s2"},
-            ]
-            rule = {"type": "rule", "size": 1.4, "color": line, "tooltip": None}
-            if dash:
-                rule["strokeDash"] = dash
-            layers.append(
-                {
-                    "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 2}},
-                    "transform": steps,
-                    "layer": [
-                        {
-                            "mark": {"type": "rect", "minWidth": 0.5, "opacity": 0.3},
-                            "encoding": {"x": X(), "x2": X2(), "y2": {"datum": 0}, "color": {"value": "#94a3b8"}, "tooltip": [{"field": "score", "title": tip, "format": ".2f"}]},
-                        },
-                        {"mark": rule, "encoding": {"x": X("_x"), "x2": X2("_x2"), "y2": {"field": "_s2"}}},
-                    ],
-                }
-            )
+    def bw_track(name, label, height, url_param, hide_expr, colour, tip):
+        # A signal bigWig streamed by the browser: GenomeSpy reads only the visible window, from the zoom
+        # level that fits it. Drawn as solid bars from zero, one per stored bin (a step histogram, as in
+        # IGV/UCSC): the files hold values on fixed bins, so nothing is interpolated between them.
+        # A file whose URL repeats the first tumor replicate's has no file of its own and is filtered out.
         return {
             "name": name,
             "height": height,
             "title": title(label),
+            "data": {"lazy": {"type": "bigwig", "url": {"expr": url_param}, "pixelsPerBin": 2}},
+            "transform": [{"type": "filter", "expr": hide_expr}] if hide_expr else [],
+            "mark": {"type": "rect", "minWidth": 0.5, "color": colour},
             "encoding": {
-                "y": {"field": "score", "type": "quantitative", "title": None, "scale": {"zero": True}, "axis": {"tickCount": 3}}
+                "x": X(),
+                "x2": X2(),
+                "y": {"field": "score", "type": "quantitative", "title": None, "scale": {"zero": True}, "axis": {"tickCount": 3}},
+                "y2": {"datum": 0},
+                "tooltip": [{"field": "score", "title": tip, "format": ".2f"}],
             },
-            "layer": layers,
         }
 
+    # TCGA ATAC bigWigs hold scaled Tn5 insertion counts on fixed 100-bp bins; one row per technical replicate.
+    _tumor_tip = "Normalized insertions / 100 bp"
     tumor = bw_track(
         "tumor",
-        "Focus tumor - TCGA ATAC insertions, T1 solid / T2 dashed (shift+drag to select)",
-        96,
-        [
-            ("tumorBw1", None, "#1e293b", None, "Tumor ATAC insertions (T1)"),
-            ("tumorBw2", "tumorBw2 != tumorBw1", "#1e293b", [4, 2], "Tumor ATAC insertions (T2)"),
-        ],
+        "Focus tumor – TCGA ATAC, normalized Tn5 insertions (100-bp bins) · replicate T1",
+        48,
+        "tumorBw1",
+        None,
+        "#1e293b",
+        _tumor_tip,
     )
     tumor["params"] = [{"name": "sel", "select": {"type": "interval", "encodings": ["x"]}}]
+    tumor_t2 = bw_track(
+        "tumor_t2",
+        "Focus tumor – replicate T2 (empty when the tumor has one replicate)",
+        48,
+        "tumorBw2",
+        "tumorBw2 != tumorBw1",
+        "#1e293b",
+        _tumor_tip,
+    )
     normal = bw_track(
         "normal",
-        "Matched ENCODE normal - ATAC fold change",
+        "Matched ENCODE normal – ATAC fold change",
         44,
-        [("normalBw", "normalBw != tumorBw1", "#475569", None, "Normal ATAC fold change")],
+        "normalBw",
+        "normalBw != tumorBw1",
+        "#64748b",
+        "Normal ATAC fold change",
     )
 
     nmf = {
@@ -1148,7 +1142,7 @@ def _(
     ]
     # Genes -> rE2G links -> cCREs -> focus tumor CN + ATAC vs matched normal -> NMF loadings ->
     # sequence-model tracks -> cohort ATAC heatmap -> cohort copy number.
-    TRACK_ORDER = [cyto, genes, links, ccre_strip, ascat, tumor, normal, nmf, pred,
+    TRACK_ORDER = [cyto, genes, links, ccre_strip, ascat, tumor, tumor_t2, normal, nmf, pred,
                    dynseq("dynseq", "contribUrl", "Primary model - contribution scores (dynseq letters below ~300 bp)", "#0f766e"),
                    dynseq("dynseq_cmp", "cmpUrl", "Compare model - contribution scores", "#b45309"),
                    motifs, cohort_atac, cohort_cn]
@@ -1610,7 +1604,7 @@ def _(
     )
     push("segments", cn_segments.select("chrom", "start", "end", "copy_number", "n_ccres"))
     push("overview_cn", cn_segments.select("chrom", "start", "end", "copy_number"))
-    # The top two tracks stream this tumor's ATAC bigWigs and its matched normal's; only URLs change.
+    # The tumor replicate and matched-normal tracks stream this tumor's ATAC bigWigs; only URLs change.
     try:
         _bw = resolve_bigwigs(focus, header["encode_encff"])
     except Exception:
