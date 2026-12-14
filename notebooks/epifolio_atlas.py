@@ -1512,6 +1512,7 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(
     BROWSER_SPEC,
+    LOADED: dict,
     SAMPLES,
     SETTLE_S,
     cnv,
@@ -1576,6 +1577,17 @@ def _(
                 return c, int(x - cnv.CHROM_OFFSET[c])
         return "chr1", int(x)
 
+    def brush_to_sel(iv):
+        # cCREs are loaded one chromosome at a time, so a brush across a chromosome boundary keeps only its part
+        # on the loaded chromosome (it would otherwise pair one chromosome's start with another's end).
+        lo, hi = iv
+        if LOADED["range"] is not None and lin_to_pos(lo)[0] != lin_to_pos(hi)[0]:
+            _c = LOADED["range"][0]
+            _lo, _hi = max(lo, cnv.CHROM_OFFSET[_c]), min(hi, cnv.CHROM_OFFSET[_c] + cnv.CHROM_SIZES[_c] - 1)
+            if _lo <= _hi:
+                lo, hi = _lo, _hi
+        return (*lin_to_pos(lo), lin_to_pos(hi)[1], "brushed interval")
+
     push("cyto", read_cytobands())
 
     def interval_of(v):
@@ -1624,7 +1636,7 @@ def _(
         with _lock:
             if iv and iv != _settle["last"]:
                 _now = time.monotonic()
-                _settle.update(sel=(*lin_to_pos(iv[0]), lin_to_pos(iv[1])[1], "brushed interval"), last=iv, due=_now + SETTLE_S, sel_at=_now)
+                _settle.update(sel=brush_to_sel(iv), last=iv, due=_now + SETTLE_S, sel_at=_now)
                 woke = True
             # Every pan / zoom frame updates nav; only the settled view reaches marimo, to stream that region.
             if nv and nv != _settle["last_view"]:
@@ -1906,13 +1918,14 @@ def _(
                 }
             ),
         )
-        if e2g_links is not None:
-            push(
-                "links",
-                e2g_links.filter((pl.col("chrom") == _chrom) & (pl.col("end") >= _lo - 1_000_000) & (pl.col("start") <= _hi + 1_000_000))
-                .with_columns(((pl.col("start") + pl.col("end")) // 2).alias("mid"), pl.lit(focus_row["encode_tissue"] or "").alias("cell"))
-                .select(*[pl.col(c).cast(pl.Int32) for c in ("start", "end", "mid", "tss")], "chrom", "gene", "score", "cell"),
-            )
+        # A tissue without rE2G links sends an empty table, so the previous tissue's links never stay on screen.
+        _links = e2g_links if e2g_links is not None else pl.DataFrame(schema={"chrom": pl.String, "start": pl.Int64, "end": pl.Int64, "tss": pl.Int64, "gene": pl.String, "score": pl.Float32})
+        push(
+            "links",
+            _links.filter((pl.col("chrom") == _chrom) & (pl.col("end") >= _lo - 1_000_000) & (pl.col("start") <= _hi + 1_000_000))
+            .with_columns(((pl.col("start") + pl.col("end")) // 2).alias("mid"), pl.lit(focus_row["encode_tissue"] or "").alias("cell"))
+            .select(*[pl.col(c).cast(pl.Int32) for c in ("start", "end", "mid", "tss")], "chrom", "gene", "score", "cell"),
+        )
         push("genes", read_genes().filter((pl.col("chrom") == _chrom) & (pl.col("end") >= _lo - 2_000_000) & (pl.col("start") <= _hi)).drop("length"))
         set_params(progFocus=program_dd.value if program_dd.value in PROGRAMS else "all")
         return heatmap_note, locus_ccres
