@@ -1688,7 +1688,9 @@ def _(SAMPLES, SEED, driver_table, get_clicked_focus, mo, pl, refined_ids):
     _labels = locus_tumors["label"].to_list()
     _want = get_clicked_focus() or next((l for l in _labels if SEED.get("focus") and SEED["focus"] in l), None)
     focus_dd = mo.ui.dropdown(options=_labels, value=_want if _want in _labels else (_labels[0] if _labels else None), label="Focus tumor", searchable=True)
-    return focus_dd, locus_dd, locus_tumors
+    # Any RefSeq gene, typed: overrides the driver dropdown while it holds text; clear it to go back.
+    gene_search = mo.ui.text(placeholder="e.g. MYC", label="…or any gene", debounce=True)
+    return focus_dd, gene_search, locus_dd, locus_tumors
 
 
 @app.cell(hide_code=True)
@@ -1765,6 +1767,7 @@ def _(
     LOCUS_NO_LINKS,
     LOCUS_PAD,
     e2g_links,
+    gene_search,
     locus_dd,
     pl,
     read_genes,
@@ -1772,13 +1775,13 @@ def _(
     # ---- The locus window: the driver gene plus every rE2G-linked enhancer of it, padded ----
     def _window(_gene):
         _chrom, _lo, _hi = _gene["chrom"], int(_gene["start"]), int(_gene["end"])
-        _lk = e2g_links.filter((pl.col("gene") == locus_dd.value) & (pl.col("chrom") == _chrom)) if e2g_links is not None else None
+        _lk = e2g_links.filter((pl.col("gene") == locus_gene) & (pl.col("chrom") == _chrom)) if e2g_links is not None else None
         if _lk is not None and _lk.height:
             _lo, _hi = min(_lo, int(_lk["start"].min())) - LOCUS_PAD, max(_hi, int(_lk["end"].max())) + LOCUS_PAD
-            locus_note = f"{locus_dd.value} and its {_lk.height} rE2G-linked enhancers"
+            locus_note = f"{locus_gene} and its {_lk.height} rE2G-linked enhancers"
         else:
             _lo, _hi = _lo - LOCUS_NO_LINKS, _hi + LOCUS_NO_LINKS
-            locus_note = f"{locus_dd.value} ± {LOCUS_NO_LINKS // 1000} kb (no rE2G links to it in this tissue)"
+            locus_note = f"{locus_gene} ± {LOCUS_NO_LINKS // 1000} kb (no rE2G links to it in this tissue)"
         _lo = max(0, _lo)
         if _hi - _lo > LOCUS_MAX:
             _mid = (_lo + _hi) // 2
@@ -1787,10 +1790,14 @@ def _(
         return (_chrom, _lo, _hi), locus_note
 
     locus, locus_note = None, ""
-    _g = read_genes().filter(pl.col("symbol") == (locus_dd.value or "")).sort("score", descending=True)
+    # The typed gene (matched without case, then shown by its RefSeq symbol) wins over the driver dropdown.
+    _typed = gene_search.value.strip().upper()
+    locus_gene = _typed or locus_dd.value or ""
+    _g = read_genes().filter(pl.col("symbol").str.to_uppercase() == locus_gene.upper()).sort("score", descending=True)
     if _g.height:
+        locus_gene = _g["symbol"][0]
         locus, locus_note = _window(_g.row(0, named=True))
-    return locus, locus_note
+    return locus, locus_gene, locus_note
 
 
 @app.cell(hide_code=True)
@@ -2002,14 +2009,15 @@ def _(get_loaded, pl):
 @app.cell(hide_code=True)
 def _(
     clear_pick_btn,
-    driver_table,
     e2g_meta,
     focus_dd,
     focus_row,
+    gene_search,
     heatmap_note,
     loaded_note,
     locus,
     locus_dd,
+    locus_gene,
     locus_note,
     mo,
     models,
@@ -2029,9 +2037,9 @@ def _(
 
     if locus is None or focus_row is None:
         _why = (
-            "Tick driver genes in Drivers to open their loci here."
-            if not (driver_table.value is not None and len(driver_table.value))
-            else f"{locus_dd.value} is not in the RefSeq gene track." if locus_dd.value and focus_row is not None
+            "Tick driver genes in Drivers to open their loci here, or type any gene above."
+            if not locus_gene
+            else f"{locus_gene} is not in the RefSeq gene track." if focus_row is not None
             else "No selected tumor has ATAC data in the payload."
         )
         _status = mo.md(f"<span style='opacity:.6'>{_why}</span>")
@@ -2058,7 +2066,7 @@ def _(
         + "}</style>"
     )
     mo.vstack(
-        [mo.hstack([locus_dd, focus_dd, clear_pick_btn], justify="start", gap=0.8, align="end"), _status, _toggle]
+        [mo.hstack([locus_dd, gene_search, focus_dd, clear_pick_btn], justify="start", gap=0.8, align="end"), _status, _toggle]
     ) if tabs.value == "5 · Locus" else _toggle
 
 
@@ -2238,7 +2246,7 @@ def _(
     elem_motifs,
     elem_targets,
     go,
-    locus_dd,
+    locus_gene,
     mo,
     model_labels,
     pl,
@@ -2256,7 +2264,7 @@ def _(
         _layout = dict(template="plotly_white", margin=dict(l=50, r=10, t=40, b=40), font=dict(size=11), legend=dict(font=dict(size=10)))
         _present = set(elem_base["class"].drop_nulls().to_list())
         _classes = [c for c in CCRE_CLASSES if c in _present] + sorted(_present - set(CCRE_CLASSES))
-        _driver = locus_dd.value or ""
+        _driver = locus_gene
         # cCREs whose motif instances were read (the motif read stops at MOTIF_CCRE_MAX, in selection order).
         _read = set(sel_ccres.head(MOTIF_CCRE_MAX).select(pl.col("cCRE").fill_null(pl.col("rDHS")))["cCRE"].to_list())
         # cCREs with reads in both the focus tumor and its matched normal (values at or below NO_READ mean no reads).
