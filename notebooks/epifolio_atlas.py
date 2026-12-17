@@ -1151,7 +1151,25 @@ def _(
                     "color": {"field": "copy_number", "type": "nominal", "scale": _cn_scale, "legend": None},
                     "tooltip": [{"field": "chrom", "title": "Chrom"}, {"field": "start", "title": "Start"}, {"field": "end", "title": "End"}, {"field": "copy_number", "title": "Focus tumor CN"}],
                 },
-            }
+            },
+            # The chromosome holding the middle of the view, boxed (GenomeSpy's genome-overview recipe: one
+            # axisGenome row per chromosome, kept by the live bounds of the nav brush; no data from Python).
+            {
+                "data": {"lazy": {"type": "axisGenome", "channel": "x"}},
+                "transform": [
+                    {
+                        "type": "filter",
+                        "expr": "selectionBounds(nav, 'x') != null"
+                        " && datum.continuousStart <= (selectionBounds(nav, 'x')[0] + selectionBounds(nav, 'x')[1]) / 2"
+                        " && (selectionBounds(nav, 'x')[0] + selectionBounds(nav, 'x')[1]) / 2 < datum.continuousEnd",
+                    }
+                ],
+                "mark": {"type": "rect", "fillOpacity": 0, "stroke": "#0f172a", "strokeWidth": 1.5, "clip": False, "tooltip": None},
+                "encoding": {
+                    "x": {"field": "continuousStart", "type": "locus", "scale": {"zoom": False}, "axis": None},
+                    "x2": {"field": "continuousEnd"},
+                },
+            },
         ],
     }
 
@@ -1183,7 +1201,8 @@ def _(
         "transform": [
             {"type": "linearizeGenomicCoordinate", "chrom": "chrom", "pos": ["start", "end"], "as": ["_start", "_end"]},
             {"type": "collect", "sort": {"field": ["_start"]}},
-            {"type": "pileup", "start": "_start", "end": "_end", "as": "_lane", "spacing": 5000},
+            # As in GenomeSpy's RefSeq gene recipe: minus- and plus-strand genes keep to their own lanes where they can.
+            {"type": "pileup", "start": "_start", "end": "_end", "as": "_lane", "spacing": 5000, "preference": "strand", "preferredOrder": ["-", "+"]},
             {"type": "filter", "expr": "datum._lane < 3"},
         ],
         "encoding": {"y": {"field": "_lane", "type": "index", "axis": None, "scale": {"domain": [0, 3], "zoom": False, "paddingInner": 0.45, "paddingOuter": 0.25}}},
@@ -1206,8 +1225,22 @@ def _(
                     {"type": "measureText", "field": "symbol", "fontSize": 10, "as": "_tw"},
                     {"type": "filterScoredLabels", "lane": "_lane", "score": "score", "pos": "_start", "pos2": "_end", "asMidpoint": "_mid", "width": "_tw", "padding": 6},
                 ],
-                "mark": {"type": "text", "size": 10, "dy": -7, "color": "#0f172a", "tooltip": None},
-                "encoding": {"x": {"field": "_mid", "type": "locus", "axis": None}, "text": {"field": "symbol"}},
+                "encoding": {"x": {"field": "_mid", "type": "locus", "axis": None}},
+                "layer": [
+                    {
+                        "mark": {"type": "text", "size": 10, "dy": -7, "color": "#0f172a", "tooltip": None},
+                        "encoding": {"text": {"field": "symbol"}},
+                    },
+                    # Strand arrows beside each shown label (GenomeSpy's RefSeq gene recipe), faded in below 100 kb/px.
+                    {
+                        "opacity": {"unitsPerPixel": [100000, 40000], "values": [0, 1]},
+                        "mark": {"type": "point", "dy": -7, "size": 30, "color": "#0f172a", "tooltip": None},
+                        "encoding": {
+                            "xOffset": {"expr": "(datum._tw / 2 + 5) * (datum.strand == '-' ? -1 : 1)", "type": "quantitative", "scale": None},
+                            "shape": {"field": "strand", "type": "nominal", "scale": {"domain": ["-", "+"], "range": ["triangle-left", "triangle-right"]}, "legend": None},
+                        },
+                    },
+                ],
             },
         ],
     }
@@ -1688,8 +1721,8 @@ def _(SAMPLES, SEED, driver_table, get_clicked_focus, mo, pl, refined_ids):
     _labels = locus_tumors["label"].to_list()
     _want = get_clicked_focus() or next((l for l in _labels if SEED.get("focus") and SEED["focus"] in l), None)
     focus_dd = mo.ui.dropdown(options=_labels, value=_want if _want in _labels else (_labels[0] if _labels else None), label="Focus tumor", searchable=True)
-    # Any RefSeq gene, typed: overrides the driver dropdown while it holds text; clear it to go back.
-    gene_search = mo.ui.text(placeholder="e.g. MYC", label="…or any gene", debounce=True)
+    # Any RefSeq gene or a region, typed: overrides the driver dropdown while it holds text; clear it to go back.
+    gene_search = mo.ui.text(placeholder="MYC or chr8:127.7–127.8M", label="…or any gene / region", debounce=True)
     return focus_dd, gene_search, locus_dd, locus_tumors
 
 
@@ -1766,6 +1799,7 @@ def _(
     LOCUS_MAX,
     LOCUS_NO_LINKS,
     LOCUS_PAD,
+    cnv,
     e2g_links,
     gene_search,
     locus_dd,
@@ -1789,14 +1823,50 @@ def _(
             locus_note += f" (trimmed to {LOCUS_MAX / 1e6:.0f} Mb)"
         return (_chrom, _lo, _hi), locus_note
 
+    def _region(_text):
+        # "chr8:127,700,000-127,800,000", "8:127.7-127.8M", "chrX 1.2M" (one position opens ± LOCUS_NO_LINKS).
+        import re as _re
+
+        _m = _re.fullmatch(
+            r"(?:CHR)?([0-9]{1,2}|X|Y)\s*[:\s]\s*([\d.,]+)\s*([KM]B?)?(?:\s*[-–—]\s*([\d.,]+)\s*([KM]B?)?)?",
+            _text,
+        )
+        if _m is None or f"chr{_m[1]}" not in cnv.CHROM_SIZES:
+            return None
+        _unit = {"K": 1_000, "M": 1_000_000}
+
+        def _bp(_num, _suffix):
+            return int(float(_num.replace(",", "")) * _unit.get((_suffix or "B")[0], 1))
+
+        try:
+            _chrom, _a = f"chr{_m[1]}", _bp(_m[2], _m[3] or _m[5])
+            _b = _bp(_m[4], _m[5]) if _m[4] else None
+        except ValueError:
+            return None
+        _size = cnv.CHROM_SIZES[_chrom]
+        _lo, _hi = (min(_a, _b), max(_a, _b)) if _b is not None else (_a - LOCUS_NO_LINKS, _a + LOCUS_NO_LINKS)
+        _lo, _hi = max(0, _lo), min(_size, max(_hi, _lo + 1))
+        _note = "typed region"
+        if _hi - _lo > LOCUS_MAX:
+            _mid = (_lo + _hi) // 2
+            _lo, _hi = max(0, _mid - LOCUS_MAX // 2), min(_size, _mid + LOCUS_MAX // 2)
+            _note += f" (trimmed to {LOCUS_MAX / 1e6:.0f} Mb)"
+        return (_chrom, _lo, _hi), _note
+
     locus, locus_note = None, ""
-    # The typed gene (matched without case, then shown by its RefSeq symbol) wins over the driver dropdown.
+    # A typed region, else a typed gene (matched without case, then shown by its RefSeq symbol), wins over the
+    # driver dropdown. A region has no gene, so nothing is treated as "the driver" downstream.
     _typed = gene_search.value.strip().upper()
-    locus_gene = _typed or locus_dd.value or ""
-    _g = read_genes().filter(pl.col("symbol").str.to_uppercase() == locus_gene.upper()).sort("score", descending=True)
-    if _g.height:
-        locus_gene = _g["symbol"][0]
-        locus, locus_note = _window(_g.row(0, named=True))
+    _r = _region(_typed) if _typed else None
+    if _r is not None:
+        locus_gene = ""
+        locus, locus_note = _r
+    else:
+        locus_gene = _typed or locus_dd.value or ""
+        _g = read_genes().filter(pl.col("symbol").str.to_uppercase() == locus_gene.upper()).sort("score", descending=True)
+        if _g.height:
+            locus_gene = _g["symbol"][0]
+            locus, locus_note = _window(_g.row(0, named=True))
     return locus, locus_gene, locus_note
 
 
@@ -2099,15 +2169,16 @@ def _(CCRE_CLASSES, mo):
 
 
 @app.cell(hide_code=True)
-def _(clear_sel, mo):
-    clear_pick_btn = mo.ui.button(label="Clear selection", kind="neutral", on_click=lambda _: clear_sel())
+def _(clear_sel, mo, set_zpick):
+    clear_pick_btn = mo.ui.button(label="Clear selection", kind="neutral", on_click=lambda _: (clear_sel(), set_zpick([])))
     return (clear_pick_btn,)
 
 
 @app.cell(hide_code=True)
-def _(class_chips, get_sel, locus_ccres, pl, set_params):
+def _(class_chips, get_sel, locus_ccres, pl, set_params, set_zpick):
     # ---- Elements selection: the browser's interval or click ----
     set_params(classKey="|".join(class_chips.value))
+    set_zpick([])  # a new set of cCREs starts with no scatter pick
     _sel = get_sel()
     _browser = []
     if _sel is not None:
@@ -2206,6 +2277,7 @@ def _(e2g_links, family_filter, motif_rows, pl, sel_ccres):
     elements_view = (
         _base.join(_targets, on="_key", how="left")
         .join(_fam, on="_key", how="left")
+        .with_columns(pl.col("_key").alias("cCRE"))
         .drop("_key", "rDHS")
         .rename({"nmf": "program", "tumor_z": "focus tumor z", "healthy_z": "normal z", "copy_number": "focus CN"})
     )
@@ -2234,6 +2306,13 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    # cCREs picked (lasso / box) on the tumor-vs-normal scatter; kept as state so redrawing the figure keeps them.
+    get_zpick, set_zpick = mo.state([])
+    return get_zpick, set_zpick
+
+
+@app.cell(hide_code=True)
 def _(
     CCRE_CLASSES,
     CN_COLORS,
@@ -2245,6 +2324,7 @@ def _(
     elem_base,
     elem_motifs,
     elem_targets,
+    get_zpick,
     go,
     locus_gene,
     mo,
@@ -2256,7 +2336,7 @@ def _(
 ):
     # ---- Summary of the selected cCREs: counts by class (split by one stored field), tumor vs normal
     # accessibility, and the predicted TF motif families. Everything is read from what the tables hold. ----
-    summary_view, summary_note = None, ""
+    summary_view, summary_note, z_plot = None, "", None
     if tabs.value == "6 · Elements" and elem_base.height:
         _QUAL = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#17becf"]
         _GRAY, _LIGHT = "#a1a1aa", "#e4e4e7"
@@ -2270,6 +2350,10 @@ def _(
         # cCREs with reads in both the focus tumor and its matched normal (values at or below NO_READ mean no reads).
         _valid = (pl.col("tumor_z") > NO_READ) & pl.col("healthy_z").is_not_null() & (pl.col("healthy_z") > NO_READ)
         _b = elem_base.with_columns(pl.when(_valid).then(pl.col("tumor_z") - pl.col("healthy_z")).alias("_dz"))
+        # The scatter pick narrows both bar charts (and the Elements table); the scatter itself keeps every cCRE.
+        _pick = set(get_zpick()) & set(_b["_key"].to_list())
+        _bb = _b.filter(pl.col("_key").is_in(list(_pick))) if _pick else _b
+        _of = f"{len(_pick)} of {elem_base.height} selected cCREs (picked on the scatter)" if _pick else f"{elem_base.height} selected cCREs"
 
         def _top(long, none_label, other_label, first=None):
             # The most frequent values keep their own color; the rest become "other", then "none".
@@ -2288,15 +2372,15 @@ def _(
 
         _split = summary_split.value
         _multi = ""
-        _keys = _b.select("_key", "class")
+        _keys = _bb.select("_key", "class")
         if _split == "cCRE class":
             _long = _keys.with_columns(pl.col("class").alias("value"))
             _cmap = dict(CCRE_CLASSES)
         elif _split == "NMF program":
-            _long = _b.select("_key", "class", pl.col("nmf").fill_null("none").alias("value"))
+            _long = _bb.select("_key", "class", pl.col("nmf").fill_null("none").alias("value"))
             _cmap = dict(zip(PROGRAMS, NMF_COLORS)) | {"none": _GRAY}
         elif _split == "Focus copy number":
-            _long = _b.select("_key", "class", pl.col("copy_number").fill_null("Unmapped").alias("value"))
+            _long = _bb.select("_key", "class", pl.col("copy_number").fill_null("Unmapped").alias("value"))
             _cmap = dict(zip(CN_LEVELS, CN_COLORS))
         elif _split == "Target gene (rE2G)":
             _long, _cmap = _top(
@@ -2322,7 +2406,7 @@ def _(
                 hovertemplate=f"%{{x}} · {_v}: %{{y}} cCREs<extra></extra>",
             )
         _fig_class.update_layout(
-            barmode="stack", height=380, title=dict(text=f"{elem_base.height} selected cCREs by class, split by {_split.lower()}", font=dict(size=13)),
+            barmode="stack", height=380, title=dict(text=f"{_of} by class, split by {_split.lower()}", font=dict(size=13)),
             yaxis_title="cCREs", **_layout,
         )
         if _split == "cCRE class":
@@ -2339,7 +2423,12 @@ def _(
                     x=_d["healthy_z"].to_list(), y=_d["tumor_z"].to_list(), mode="markers", name=_k,
                     marker=dict(color=CCRE_CLASSES.get(_k, _GRAY), size=7, opacity=0.8, line=dict(width=0.5, color="#ffffff")),
                     customdata=_d.select("_key", "nmf", "targets").rows(),
-                    hovertemplate="%{customdata[0]}<br>tumor z %{y:.2f} · normal z %{x:.2f}<br>%{customdata[1]} · %{customdata[2]}<extra></extra>",
+                    # "cCRE=%{…}": marimo returns each "name=%{…}" part of the template as a field of a selected point.
+                    hovertemplate="cCRE=%{customdata[0]}<br>tumor z %{y:.2f} · normal z %{x:.2f}<br>%{customdata[1]} · %{customdata[2]}<extra></extra>",
+                    # The pick stays drawn across redraws: picked points solid, the rest faded.
+                    selectedpoints=[i for i, k in enumerate(_d["_key"].to_list()) if k in _pick] if _pick else None,
+                    selected=dict(marker=dict(opacity=1)),
+                    unselected=dict(marker=dict(opacity=0.15)),
                 )
         if _sc.height:
             _lo = float(min(_sc["healthy_z"].min(), _sc["tumor_z"].min()))
@@ -2347,13 +2436,14 @@ def _(
             _fig_z.add_shape(type="line", x0=_lo, y0=_lo, x1=_hi, y1=_hi, line=dict(color=_GRAY, dash="dot", width=1))
         _fig_z.update_layout(
             height=380, title=dict(text=f"Focus tumor vs matched normal ATAC z ({_sc.height} of {_b.height} cCREs have both)", font=dict(size=13)),
-            xaxis_title="matched normal ATAC z", yaxis_title="focus tumor ATAC z", **_layout,
+            xaxis_title="matched normal ATAC z", yaxis_title="focus tumor ATAC z", dragmode="lasso", **_layout,
         )
+        z_plot = mo.ui.plotly(_fig_z)
 
         # Predicted TFs: how many selected cCREs hold each motif family, and which ENCODE ChromBPNet model calls it.
         _fig_tf = None
         if elem_motifs.height:
-            _src = elem_motifs.group_by("_key", "family").agg(pl.col("source").unique().alias("s")).with_columns(
+            _src = (elem_motifs.filter(pl.col("_key").is_in(list(_pick))) if _pick else elem_motifs).group_by("_key", "family").agg(pl.col("source").unique().alias("s")).with_columns(
                 pl.when(pl.col("s").list.len() > 1).then(pl.lit("both"))
                 .otherwise(pl.col("s").list.first()).alias("source")
             )
@@ -2375,7 +2465,7 @@ def _(
                 )
             _fig_tf.update_layout(
                 barmode="stack", height=max(280, 22 * len(_fams) + 120),
-                title=dict(text=f"ChromBPNet predicted TF motif families in {len(_read & set(elem_base['_key'].to_list()))} read cCREs (top {len(_fams)})", font=dict(size=13)),
+                title=dict(text=f"ChromBPNet predicted TF motif families in {len(_read & set(elem_base['_key'].to_list()))} read cCREs (top {len(_fams)})" + (" · scatter pick" if _pick else ""), font=dict(size=13)),
                 xaxis_title="cCREs with an instance", **_layout,
             )
             _fig_tf.update_layout(margin=dict(l=50, r=10, t=80, b=40), legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0, font=dict(size=10)))
@@ -2383,15 +2473,24 @@ def _(
             x for x in (
                 _multi,
                 "TF families are ENCODE ChromBPNet predictions for the matched normal tissue and cell line.",
+                "Lasso or box points on the scatter to narrow both bar charts and the Elements table; Clear selection resets it.",
             ) if x
         )
         summary_view = mo.vstack(
             [
-                mo.hstack([_fig_class, _fig_z], widths=[1, 1], gap=1),
+                mo.hstack([_fig_class, z_plot], widths=[1, 1], gap=1),
                 _fig_tf if _fig_tf is not None else mo.md("<span style='font-size:.8rem;opacity:.7'>No motif instances in the selected cCREs.</span>"),
             ]
         )
-    return summary_note, summary_view
+    return summary_note, summary_view, z_plot
+
+
+@app.cell(hide_code=True)
+def _(get_zpick, set_zpick, z_plot):
+    # Lasso / box on the scatter -> picked cCREs. The empty value of a freshly redrawn scatter never clears them.
+    _keys = sorted({str(p["cCRE"]) for p in ((z_plot.value if z_plot is not None else None) or []) if isinstance(p, dict) and p.get("cCRE")})
+    if _keys and _keys != list(get_zpick()):
+        set_zpick(_keys)
 
 
 @app.cell(hide_code=True)
@@ -2409,6 +2508,7 @@ def _(
     elements_view,
     family_filter,
     focus_row,
+    get_zpick,
     heatmap_plot,
     intogen_cancers,
     intogen_grid,
@@ -2484,10 +2584,12 @@ def _(
                 ]
             )
     elif _t == "6 · Elements":
+        # Only cCREs with reads in both the focus tumor and its matched normal are on the scatter, so a pick keeps only those.
+        _zp = set(get_zpick()) & set(elements_view["cCRE"].to_list())
         _right = mo.ui.tabs(
             {
-                "Elements": mo.ui.table(
-                    elements_view,
+                ("Elements · scatter pick" if _zp else "Elements"): mo.ui.table(
+                    elements_view.filter(pl.col("cCRE").is_in(list(_zp))) if _zp else elements_view,
                     selection=None,
                     page_size=12,
                     show_column_summaries=False,
