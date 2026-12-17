@@ -11,7 +11,7 @@
 #     "pyarrow>=18.0.0",
 #     "plotly>=6.1.2",
 #     "polars>=1.42.0",
-#     "epifolio @ git+https://github.com/abdenlab/epifolio-notebooks.git#subdirectory=lib",
+#     "epifolio[tcpa] @ git+https://github.com/abdenlab/epifolio-notebooks.git#subdirectory=lib",
 # ]
 #
 # [tool.marimo.runtime]
@@ -556,6 +556,27 @@ def _(
             CYTOBAND_URL, separator="\t", has_header=False, new_columns=["chrom", "chromStart", "chromEnd", "name", "gieStain"]
         ).filter(pl.col("chrom").is_in(cnv.CHROMS))
 
+    @functools.cache
+    def read_rppa():
+        """TCPA RPPA500-TCGA protein levels (RBN, level 4), read on first use from the hosted store, in memory only.
+
+        Returns the tumor × antibody matrix, each tumor's TCGA code, and one row per antibody with a verified
+        target: its display label and curated gene symbols (a multi-target antibody lists several)."""
+        from epifolio.tcpa.loaders import load_tcga_rppa500
+
+        _, expr, obs, _ = load_tcga_rppa500()
+        meta = expr.attrs["feature_metadata"]
+        meta = meta.loc[meta["annotation_status"].eq("verified")]
+        antibodies = pl.DataFrame(
+            {
+                "antibody": meta.index.astype(str).tolist(),
+                # R-style labels prefix a leading digit with "x" (x14-3-3-beta, x4E-BP1); show them as published.
+                "label": [l[1:] if l[:1] == "x" and l[1:2].isdigit() else l for l in meta["display_label"].astype(str)],
+                "gene": [json.loads(g) if isinstance(g, str) and g.startswith("[") else [] for g in meta["gene_symbols"]],
+            }
+        )
+        return expr.loc[:, meta.index], obs["Tumor"].astype(str), antibodies
+
     with mo.status.spinner(title="Reading the sample index…"):
         SAMPLES = read_samples()
     return (
@@ -566,8 +587,27 @@ def _(
         read_cytobands,
         read_genes,
         read_rows,
+        read_rppa,
         read_w_rows,
     )
+
+
+@app.cell(hide_code=True)
+def _(mo, read_rppa):
+    # Start reading TCPA RPPA500-TCGA (~3 s) in the background as the notebook opens, so the Drivers violins are
+    # usually ready by the time that tab is reached. A marimo thread, so the read runs in this cell's context.
+    import concurrent.futures as _cf
+
+    RPPA_JOB = _cf.Future()
+
+    def _load():
+        try:
+            RPPA_JOB.set_result(read_rppa())
+        except BaseException as _e:  # handed to whoever waits on the result
+            RPPA_JOB.set_exception(_e)
+
+    mo.Thread(target=_load, daemon=True).start()
+    return (RPPA_JOB,)
 
 
 @app.cell(hide_code=True)
@@ -1050,7 +1090,122 @@ def _(INTOGEN_COHORT, SEED, h_frame, mo, pl, read_intogen, refined_ids):
         if len(_cohorts) > 1 and intogen_rows.height
         else None
     )
-    return driver_table, intogen_cancers, intogen_grid
+    return driver_table, intogen_cancers, intogen_grid, intogen_rows
+
+
+@app.cell(hide_code=True)
+def _(CANCER_COLORS_ANY, RPPA_JOB, functools, go, np, pl):
+    # ---- The RPPA violins above the drivers table, built once per (cancers, drivers) and reused on every
+    # return to the tab. TCPA RPPA500-TCGA protein levels of the listed drivers in every tumor of the chosen
+    # cancers; IntOGen role as background bands (a gene with different roles in the chosen cancers is "mixed").
+    # One cancer: violins colored by role; several: colored by cancer. Nothing measured: None. ----
+    _ROLE_COLORS = {"Act": "#c2410c", "LoF": "#1d4ed8", "ambiguous": "#71717a", "mixed": "#7e22ce"}
+
+    def _norm(text):
+        return "".join(ch for ch in text.lower() if ch.isalnum())
+
+    @functools.cache
+    def rppa_figure(cancers: tuple, drivers: tuple):
+        """drivers: (gene, cancer, role, % mutated) rows of the drivers table."""
+        expr, tumor, antibodies = RPPA_JOB.result()
+        drv = pl.DataFrame(list(drivers), schema=["gene", "cancer", "role", "pct"], orient="row")
+        genes = (
+            drv.group_by("gene")
+            .agg(pl.col("pct").max(), pl.col("role").unique().sort().alias("roles"))
+            .with_columns(pl.when(pl.col("roles").list.len() == 1).then(pl.col("roles").list.first()).otherwise(pl.lit("mixed")).alias("group"))
+            .sort(["pct", "gene"], descending=[True, False])
+        )
+        order = {g: i for i, g in enumerate(_ROLE_COLORS)}
+        cols = (
+            antibodies.explode("gene")
+            .join(genes.select("gene", "group", pl.int_range(pl.len()).alias("_rank")), on="gene", how="inner")
+            .with_columns(pl.col("group").replace_strict(order).alias("_g"))
+            .sort(["_g", "_rank", "label"])
+        )
+        present = [c for c in cancers if c in set(tumor.tolist())]
+        if not cols.height or not present:
+            return None
+        # The antibody alone when it already names its gene (EGFR_pY1068, ATM_pS1981), else with the gene (p53 (TP53)).
+        cols = cols.with_columns(
+            pl.struct("gene", "label").map_elements(
+                lambda r: r["label"] if _norm(r["label"]).startswith(_norm(r["gene"])) else f"{r['label']} ({r['gene']})",
+                return_dtype=pl.String,
+            ).alias("x")
+        )
+        # Long form straight from the matrix (row-major: each tumor's antibodies in turn); NaN = not measured.
+        keep = tumor.isin(present).to_numpy()
+        abs_used = list(dict.fromkeys(cols["antibody"].to_list()))
+        values = expr.loc[keep, abs_used].to_numpy(dtype="float64")
+        long = (
+            pl.DataFrame(
+                {
+                    "_cancer": np.repeat(tumor[keep].to_numpy(), len(abs_used)),
+                    "antibody": np.tile(np.array(abs_used, dtype=object), int(keep.sum())),
+                    "y": values.ravel(),
+                }
+            )
+            .with_columns(pl.col("y").fill_nan(None))
+            .drop_nulls("y")
+            .join(cols.select("antibody", "x", "group", "_g", "_rank"), on="antibody", how="inner")
+        )
+        cats = cols["x"].to_list()
+        single = len(present) == 1
+        fig = go.Figure()
+        for key in (list(dict.fromkeys(cols["group"].to_list())) if single else present):
+            d = long.filter(pl.col("group" if single else "_cancer") == key)
+            if not d.height:
+                continue
+            color = _ROLE_COLORS[key] if single else CANCER_COLORS_ANY.get(key, "#64748b")
+            fig.add_violin(
+                x=d["x"].to_list(), y=d["y"].to_numpy(), name=key, legendgroup=key,
+                offsetgroup="all" if single else key,
+                fillcolor=color, opacity=0.85, line=dict(color="#334155", width=0.8),
+                box_visible=True, meanline_visible=False, points=False, spanmode="hard",
+            )
+        # Role bands behind the violins, named at the top; categories sit at 0, 1, 2… on the x axis.
+        groups = cols["group"].to_list()
+        start = 0
+        for i in range(1, len(groups) + 1):
+            if i == len(groups) or groups[i] != groups[start]:
+                fig.add_shape(type="rect", xref="x", yref="paper", x0=start - 0.5, x1=i - 0.5, y0=0, y1=1,
+                              fillcolor=_ROLE_COLORS[groups[start]], opacity=0.07, line_width=0, layer="below")
+                fig.add_annotation(x=(start + i - 1) / 2, y=1, xref="x", yref="paper", yanchor="bottom", showarrow=False,
+                                   text=f"<b>{groups[start]}</b>", font=dict(size=11, color=_ROLE_COLORS[groups[start]]))
+                start = i
+        # A few extreme tumors would flatten every violin: the axis spans the 0.5–99.5th percentile.
+        lo, hi = np.quantile(long["y"].to_numpy(), [0.005, 0.995])
+        pad = 0.08 * (hi - lo)
+        fig.update_layout(
+            violinmode="group", violingap=0.15, violingroupgap=0.05,
+            height=380, template="plotly_white", margin=dict(l=55, r=10, t=64, b=10), font=dict(size=11),
+            title=dict(
+                text=f"Protein levels (TCPA RPPA) · {cols['gene'].n_unique()} of {genes.height} drivers measured",
+                font=dict(size=13),
+            ),
+            yaxis=dict(title="RPPA level (RBN, level 4)", range=[lo - pad, hi + pad]),
+            xaxis=dict(categoryorder="array", categoryarray=cats, tickangle=-35),
+            legend=dict(orientation="h", yanchor="bottom", y=1.06, x=1, xanchor="right", font=dict(size=10)),
+        )
+        return fig
+
+    return (rppa_figure,)
+
+
+@app.cell(hide_code=True)
+def _(intogen_cancers, intogen_rows, mo, pl, rppa_figure, tabs):
+    # ---- Shown above the drivers table while that tab is open; a cached figure when nothing changed ----
+    rppa_view = None
+    if tabs.value == "4 · Drivers" and intogen_rows.height:
+        _drivers = tuple(intogen_rows.select("gene", "cancer", "role", pl.col("% mutated (IntOGen cohort)")).rows())
+        try:
+            with mo.status.spinner(title="Reading TCPA RPPA500-TCGA protein levels…"):
+                rppa_view = rppa_figure(tuple(intogen_cancers), _drivers)
+        except ImportError:
+            raise  # a missing package is an environment error, not missing data: let marimo report it
+        except Exception as _e:
+            # The hosted store could not be read (network, server); the drivers table still works.
+            rppa_view = mo.md(f"<span style='font-size:.8rem;opacity:.7'>TCPA RPPA500-TCGA could not be read ({_e}).</span>")
+    return (rppa_view,)
 
 
 @app.cell(hide_code=True)
@@ -1196,51 +1351,51 @@ def _(
 
     genes = {
         "name": "genes",
-        "height": 38,
+        "height": 44,
         "data": {"name": "genes"},
         "transform": [
             {"type": "linearizeGenomicCoordinate", "chrom": "chrom", "pos": ["start", "end"], "as": ["_start", "_end"]},
             {"type": "collect", "sort": {"field": ["_start"]}},
-            # As in GenomeSpy's RefSeq gene recipe: minus- and plus-strand genes keep to their own lanes where they can.
-            {"type": "pileup", "start": "_start", "end": "_end", "as": "_lane", "spacing": 5000, "preference": "strand", "preferredOrder": ["-", "+"]},
-            {"type": "filter", "expr": "datum._lane < 3"},
+            # HiGlass-style: one row per strand (+ above, − below); genes of one strand may overlap in their row.
+            {"type": "formula", "expr": "datum.strand == '-' ? 1 : 0", "as": "_lane"},
         ],
-        "encoding": {"y": {"field": "_lane", "type": "index", "axis": None, "scale": {"domain": [0, 3], "zoom": False, "paddingInner": 0.45, "paddingOuter": 0.25}}},
+        "encoding": {
+            "y": {"field": "_lane", "type": "index", "axis": None, "scale": {"domain": [0, 2], "zoom": False, "paddingInner": 0.45, "paddingOuter": 0.25}},
+            # Strand color for the body, exons, arrowheads and labels alike.
+            "color": {"field": "strand", "type": "nominal", "scale": {"domain": ["+", "-"], "range": ["#2563eb", "#dc2626"]}, "legend": None},
+        },
         "layer": [
+            # Gene body with open chevrons every ~40 px pointing along the strand (GenomeSpy's arrow-transcript style).
             {
-                "mark": {"type": "rule", "color": "#64748b", "size": 1},
+                "mark": {"type": "arrow", "style": "arrow-transcript", "headSpacing": 40, "headWidth": 5, "minStemLength": 0},
                 "encoding": {
                     "x": {"field": "_start", "type": "locus", "scale": _link, "axis": None},
                     "x2": {"field": "_end"},
+                    "direction": {"field": "strand", "type": "nominal", "scale": {"domain": ["+", "-"], "range": ["forward", "reverse"]}},
                     "tooltip": [{"field": "symbol", "title": "Gene"}, {"field": "strand", "title": "Strand"}, {"field": "start", "title": "Start"}, {"field": "end", "title": "End"}],
                 },
             },
             {
                 "transform": [{"type": "flattenCompressedExons", "start": "_start"}],
-                "mark": {"type": "rect", "color": "#1e3a8a", "minWidth": 0.5, "minOpacity": 0.5, "tooltip": None},
+                "mark": {"type": "rect", "minWidth": 0.5, "minOpacity": 0.5, "tooltip": None},
                 "encoding": {"x": {"field": "exonStart", "type": "locus", "axis": None}, "x2": {"field": "exonEnd"}},
+            },
+            # A filled head just past the 3′ end (stem hidden), drawn over the exons.
+            {
+                "mark": {"type": "arrow", "stem": False, "headPlacement": "outside", "size": 2, "headWidth": 4, "headAngle": 35, "tooltip": None},
+                "encoding": {
+                    "x": {"field": "_start", "type": "locus", "axis": None},
+                    "x2": {"field": "_end"},
+                    "direction": {"field": "strand", "type": "nominal", "scale": {"domain": ["+", "-"], "range": ["forward", "reverse"]}},
+                },
             },
             {
                 "transform": [
                     {"type": "measureText", "field": "symbol", "fontSize": 10, "as": "_tw"},
                     {"type": "filterScoredLabels", "lane": "_lane", "score": "score", "pos": "_start", "pos2": "_end", "asMidpoint": "_mid", "width": "_tw", "padding": 6},
                 ],
-                "encoding": {"x": {"field": "_mid", "type": "locus", "axis": None}},
-                "layer": [
-                    {
-                        "mark": {"type": "text", "size": 10, "dy": -7, "color": "#0f172a", "tooltip": None},
-                        "encoding": {"text": {"field": "symbol"}},
-                    },
-                    # Strand arrows beside each shown label (GenomeSpy's RefSeq gene recipe), faded in below 100 kb/px.
-                    {
-                        "opacity": {"unitsPerPixel": [100000, 40000], "values": [0, 1]},
-                        "mark": {"type": "point", "dy": -7, "size": 30, "color": "#0f172a", "tooltip": None},
-                        "encoding": {
-                            "xOffset": {"expr": "(datum._tw / 2 + 5) * (datum.strand == '-' ? -1 : 1)", "type": "quantitative", "scale": None},
-                            "shape": {"field": "strand", "type": "nominal", "scale": {"domain": ["-", "+"], "range": ["triangle-left", "triangle-right"]}, "legend": None},
-                        },
-                    },
-                ],
+                "mark": {"type": "text", "size": 10, "dy": -7, "tooltip": None},
+                "encoding": {"x": {"field": "_mid", "type": "locus", "axis": None}, "text": {"field": "symbol"}},
             },
         ],
     }
@@ -2527,6 +2682,7 @@ def _(
     pl,
     program_dd,
     refine_note,
+    rppa_view,
     sel_note,
     selection_source,
     sort_dd,
@@ -2578,6 +2734,7 @@ def _(
             _out = mo.vstack(
                 [
                     _hint(f"{INTOGEN_RELEASE} drivers for {', '.join(intogen_cancers)} · % mutated: share of tumors in IntOGen's TCGA whole-exome cohort with a somatic mutation in the gene · tick genes to open them in Locus"),
+                    *([rppa_view] if rppa_view is not None else []),
                     mo.ui.tabs({"Drivers": driver_table, "By cancer": mo.ui.table(intogen_grid, selection=None, page_size=15)})
                     if intogen_grid is not None
                     else driver_table,
