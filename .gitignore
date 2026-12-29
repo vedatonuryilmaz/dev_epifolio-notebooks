@@ -6,6 +6,9 @@ __marimo__/
 dist/
 build/
 
+# Local test suite
+/tests/
+
 # Virtual environments
 .venv/
 venv/
