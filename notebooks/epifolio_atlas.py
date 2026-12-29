@@ -3,9 +3,11 @@
 # dependencies = [
 #     "marimo>=0.23.14",
 #     "anywidget>=0.11.0",
-#     "genome-spy-python[arrow]>=0.10.0",
+#     "genome-spy-python[arrow]==0.11.0",
 #     "wigglystuff>=0.5.9",
 #     "pyBigWig>=0.3.24",
+#     "alphagenome==2.1.0",
+#     "oxbow==0.8.2",
 #     "numpy>=2.3,<3",
 #     "pandas>=3.0.0",
 #     "pyarrow>=18.0.0",
@@ -1210,8 +1212,15 @@ def _(intogen_cancers, intogen_rows, mo, pl, rppa_figure, tabs):
 
 @app.cell(hide_code=True)
 def _(mo):
-    # One tab strip; each panel is its own cell, so a tab only re-renders what it shows.
-    tabs = mo.ui.tabs({k: "" for k in ("1 · Cancers", "2 · NMF atlas", "3 · Clinical", "4 · Drivers", "5 · Locus", "6 · Elements", "7 · Trail")})
+    get_locus_visit, visit_locus = mo.state(0)
+    return get_locus_visit, visit_locus
+
+
+@app.cell(hide_code=True)
+def _(get_locus_visit, mo):
+    # Only explicit navigation from an Elements row recreates the tab strip.
+    tabs = mo.ui.tabs({k: "" for k in ("1 · Cancers", "2 · NMF atlas", "3 · Clinical", "4 · Drivers", "5 · Locus", "6 · Elements", "7 · Trail")},
+                      value="5 · Locus" if get_locus_visit() else "1 · Cancers")
     return (tabs,)
 
 
@@ -1229,6 +1238,16 @@ def _(driver_table, mo, program_dd, refined_ids, selection_source, tabs):
             tabs,
         ]
     )
+
+
+@app.cell(hide_code=True)
+def _(cohort_table, mo, tabs):
+    # The entry table must remain available even when a Locus resource fails.
+    mo.vstack([
+        mo.md("<span style='font-size:.8rem;opacity:.7'>Tick cancers to take all of their tumors, or brush tumors on the NMF atlas.</span>"),
+        cohort_table,
+    ]) if tabs.value == "1 · Cancers" else None
+    return
 
 
 @app.cell(hide_code=True)
@@ -1257,6 +1276,13 @@ def _(CELL_LINE_MODELS, SAMPLES, mo, pl, resolve_bigwigs, resolve_model):
 
 
 @app.cell(hide_code=True)
+def _():
+    from epifolio import alphagenome as ag
+
+    return (ag,)
+
+
+@app.cell(hide_code=True)
 def _(
     BASE_COLORS,
     CCRE_CLASSES,
@@ -1267,8 +1293,11 @@ def _(
     INITIAL_URLS,
     NMF_COLORS,
     PROGRAMS,
+    ag,
+    gs,
 ):
     # ---- The GenomeSpy specification (tracks as in the genome workbench), built once per session ----
+
     _c, _s, _e = "chr10", 7_750_000, 8_650_000
     INITIAL_DOMAIN = [{"chrom": _c, "pos": _s}, {"chrom": _c, "pos": _e}]
     _link = {"domain": {"param": "nav", "initial": INITIAL_DOMAIN}}
@@ -1656,9 +1685,111 @@ def _(
         {"name": "hasTissue", "value": False},
         {"name": "hasCell", "value": False},
     ]
+    # Keep category order and colors stable across pans, even for a single allele.
+    variant_palettes = {
+        "match": {"TCGA": "#94a3b8", "Corces": "#2563eb", "Selected": "#0d9488", "Focus": "#d97706"},
+        "variant_type": {"SNV": "#2563eb", "MNV": "#7c3aed", "Insertion": "#0f766e",
+                         "Deletion": "#dc2626", "Delins": "#d97706", "Other": "#94a3b8"},
+        "effect": {"Stop/frameshift": "#dc2626", "Splice site": "#7c3aed", "Missense": "#ea580c",
+                   "In-frame": "#eab308", "UTR": "#2563eb", "Synonymous": "#0d9488", "Intronic": "#7dd3fc",
+                   "Intergenic": "#64748b", "Other": "#a16207", "Unknown": "#cbd5e1"},
+        "context": {**CCRE_CLASSES, "Multiple": "#312e81", "Outside": "#94a3b8", "Unknown": "#e2e8f0"},
+        "recurrence": {"1": "#93c5fd", "2-4": "#3b82f6", "5-9": "#1d4ed8", "10+": "#172554"},
+    }
+    _params.extend([
+        {"name": "variantField", "value": "match"},
+        {"name": "variantDomain", "value": list(variant_palettes["match"])},
+        {"name": "variantRange", "value": list(variant_palettes["match"].values())},
+    ])
+    _guide = {"orient": "top", "direction": "horizontal", "symbolSize": 75, "symbolStrokeWidth": 0, "offset": 3}
+    # One marker per allele. Scope and carrier counts follow the focus cancer, never the heatmap row order.
+    mutations = {
+        "name": "mutations",
+        "height": 42,
+        "data": {"name": "mutations"},
+        "transform": [{"type": "formula", "expr": "datum[variantField]", "as": "_color"}],
+        # GenomeSpy sorts by genomic position. Draw the focus last even when
+        # adjacent variants coincide at the current zoom level.
+        "layer": [
+            {"transform": [{"type": "filter", "expr": "!datum.focus"}],
+             "mark": {"type": "point", "minPickingSize": 8}},
+            {"transform": [{"type": "filter", "expr": "datum.focus"}],
+             "mark": {"type": "point", "minPickingSize": 8, "stroke": "#0f172a", "strokeWidth": 1.6}},
+        ],
+        "encoding": {
+            "x": X(),
+            "y": {"field": "lane", "type": "quantitative", "scale": {"domain": [0, 1]}, "axis": None},
+            "shape": {"field": "source", "type": "nominal",
+                      "legend": {**_guide, "title": "Source", "symbolFillColor": "#475569"},
+                      "scale": {"domain": ["Open TCGA", "WGS", "Both"], "range": ["circle", "diamond", "square"]}},
+            "size": {"field": "carriers", "type": "quantitative", "scale": {"type": "sqrt", "range": [24, 140]}, "legend": None},
+            "color": {
+                "field": "_color", "type": "nominal", "legend": {**_guide, "title": "Somatic variants"},
+                "scale": {"domain": {"expr": "variantDomain"}, "range": {"expr": "variantRange"}},
+            },
+            "tooltip": [{"field": k, "title": t} for k, t in (
+                ("variant_id", "hg38 · allele"), ("source", "Source"), ("match", "Patient group"),
+                ("gene", "Gene"), ("consequence", "Reported consequences"), ("effect", "Display group"),
+                ("context", "cCRE overlap"), ("elements", "Focus cCREs"), ("targets", "rE2G targets"),
+                ("kind", "Type"), ("carriers", "Distinct patients"), ("open_count", "Open"), ("wgs_count", "WGS"), ("shared_count", "Shared"), ("corces", "Corces patients"),
+                ("selected", "Selected patients"), ("focus", "Focus patient"), ("sample_match", "Same sample and vial"),
+            )],
+        },
+    }
+    # The focus tumor's junctions share the ASCAT scale. Fold ends only for drawing;
+    # both endpoints retain the same selectable junction id.
+    _sv_color = {
+        "field": "svtype", "type": "nominal",
+        "legend": {**_guide, "title": "Focus WGS junctions", "symbolType": "square", "symbolOpacity": 1},
+        "scale": {"domain": ["DEL", "DUP", "INV", "BND", "INS", "Other"],
+                  "range": ["#2563eb", "#dc2626", "#7c3aed", "#64748b", "#0f766e", "#94a3b8"]},
+    }
+    _tip = [{"field": k, "title": t} for k, t in (
+        ("svtype", "Type"), ("a", "Breakpoint A"), ("b", "Partner"), ("status", "Pairing"),
+        ("sample", "Focus match"), ("caller", "Caller"), ("filters", "Filter"), ("support", "Tumor support"),
+    )]
+    _ends = [
+        {"type": "regexFold", "columnRegex": ["^chrom(1|2)$", "^bp(1|2)$", "^strand(1|2)$", "^lo(1|2)$", "^hi(1|2)$"],
+         "asKey": "endpoint", "asValue": ["chr", "pos", "side", "low", "high"]},
+        {"type": "filter", "expr": "datum.geometry == 'link' || datum.endpoint == '1'"},
+    ]
+    _hover = {"param": "svHover", "empty": False}
+    _sv = {
+        "name": "sv_junctions", "height": 82, "visible": {"expr": "showSV"},
+        "data": {"name": "junctions"}, "encoding": {"color": _sv_color},
+        "layer": [
+            {"transform": [*_ends, {"type": "filter", "expr": "datum.high > datum.low"}],
+             "mark": {"type": "rect", "minWidth": 1, "opacity": 0.14, "tooltip": None},
+             "encoding": {"x": X("low", "chr"), "x2": X2("high", "chr")}},
+            {"transform": [{"type": "filter", "expr": "datum.geometry == 'link'"}],
+             "params": [{"name": "svHover", "select": {"type": "point", "on": "mouseover"}, "persist": False}],
+             "mark": {"type": "link", "linkShape": "arc", "minArcHeight": 5, "minPickingSize": 7,
+                      "arcFadingDistance": {"expr": "[height - 16, height]"}, "noFadingOnSecondPass": True, "clip": True},
+             "encoding": {
+                 "x": {**X("bp1", "chrom1"), "band": 0}, "x2": {**X2("bp2", "chrom2"), "band": 0},
+                 "order": {"condition": {**_hover, "value": 1}, "value": 0},
+                 "size": {"condition": [{**_hover, "value": 3}], "value": 1.5},
+                 "opacity": {"condition": [{**_hover, "value": 1}], "value": 0.7}, "tooltip": _tip}},
+            {"transform": [*_ends, {"type": "filter", "expr": "datum.side == '+' || datum.side == '-'"}],
+             "mark": {"type": "rule", "y": 0, "yOffset": -1, "size": 2.5},
+             "encoding": {"x": {**X("pos", "chr"), "band": 0}, "x2": {**X2("pos", "chr"), "band": 0},
+                          "xOffset": {"field": "side", "type": "nominal", "legend": None,
+                                      "scale": {"domain": ["-", "+"], "range": [9, -9]}}, "tooltip": _tip}},
+            {"transform": [{"type": "filter", "expr": "datum.geometry == 'single'"}],
+             "mark": {"type": "point", "shape": "diamond", "size": 56, "minPickingSize": 8},
+             "encoding": {"x": {**X("bp1", "chrom1"), "band": 0}, "tooltip": _tip}},
+        ],
+    }
+    # A long-running marimo process can retain the old schema after an upgrade.
+    # Keep its original Locus tracks usable until a fresh server loads the raster renderer.
+    ag_supported = hasattr(gs, "RasterProps")
+    _params.append({"name": "showSV", "value": False})
+    if ag_supported:
+        _params.extend({"name": k, "value": v} for k, v in ag.DEFAULTS.items())
     # Reference -> selected tumors -> focus tumor -> loadings -> sequence models.
     TRACK_ORDER = [
-        cyto, genes, links, ccre_strip, cohort_atac, cohort_cn, ascat, tumor, tumor_t2, normal, nmf,
+        cyto, genes, links, ccre_strip, mutations, *(ag.tracks(X, X2) if ag_supported else []),
+        cohort_atac, cohort_cn, *([_sv] if ag_supported else []), ascat, tumor, tumor_t2, normal, nmf,
         dynseq("dynseq", "contribUrl", "Matched-normal ChromBPNet contribution scores (dynseq letters below ~300 bp)", "#0f766e", "hasTissue"),
         motif_track("motifs", "motifUrl", "Matched-normal ChromBPNet predicted motifs", "#0d9488", "#134e4a", "hasTissue"),
         dynseq("dynseq_cmp", "cmpUrl", "Cell-line ChromBPNet contribution scores", "#b45309", "hasCell"),
@@ -1666,13 +1797,13 @@ def _(
     ]
     BROWSER_SPEC = {
         "assembly": "hg38",
-        "datasets": {k: [] for k in ("cyto", "genes", "overview_cn", "segments", "ccres", "nmf_stack", "cohort_cn", "cohort_atac", "links")},
+        "datasets": {k: [] for k in ("cyto", "genes", "overview_cn", "segments", "ccres", "nmf_stack", "cohort_cn", "cohort_atac", "links", "mutations", "junctions", *(ag.DATASETS if ag_supported else []))},
         "params": _params,
         "resolve": {"scale": {"x": "independent"}},
         "spacing": 6,
         "vconcat": [overview, {"spacing": 4, "resolve": {"scale": {"x": "shared", "y": "independent", "color": "independent"}}, "vconcat": TRACK_ORDER}],
     }
-    return (BROWSER_SPEC,)
+    return BROWSER_SPEC, ag_supported, variant_palettes
 
 
 @app.cell(hide_code=True)
@@ -1703,6 +1834,8 @@ def _(
     LOADED: dict,
     SAMPLES,
     SETTLE_S,
+    ag,
+    ag_supported,
     cnv,
     gs,
     mo,
@@ -1738,13 +1871,25 @@ def _(
     browser = gs.TopLevelSpec.from_dict(BROWSER_SPEC, validate=True).widget(
         inline=True,
         enable_click_events=True,
-        parameter_names=["nav", "sel", "cohortKey", "atacKey", "focusLab", "classKey", "pickKey", "progFocus", "contribUrl", "motifUrl", "cmpUrl", "cmpMotifUrl", "tumorBw1", "tumorBw2", "normalBw", "hasTumor", "hasTissue", "hasCell"],
+        parameter_names=["nav", "sel", "cohortKey", "atacKey", "focusLab", "classKey", "pickKey", "progFocus", "contribUrl", "motifUrl", "cmpUrl", "cmpMotifUrl", "tumorBw1", "tumorBw2", "normalBw", "hasTumor", "hasTissue", "hasCell", "showSV", "variantField", "variantDomain", "variantRange", *(ag.DEFAULTS if ag_supported else [])],
     )
 
-    def push(name: str, df: pl.DataFrame) -> None:
-        browser.set_dataset(name, to_arrow(df))
+    _last_variants = {}
 
-    _desired: dict = {}
+    def push(name: str, df: pl.DataFrame) -> None:
+        if name in ("mutations", "junctions"):
+            if name in _last_variants and _last_variants[name].equals(df):
+                return
+            browser.set_dataset(name, to_arrow(df))
+            _last_variants[name] = df
+        else:
+            browser.set_dataset(name, to_arrow(df))
+
+    ag_layers = ag.Layers()
+    # Initial empty cCRE filters already match the spec. Sending them before
+    # the widget mounts would replace the pending driver navigation.
+    _desired: dict = {"classKey": "", "pickKey": ""}
+    _desired.update({p["name"]: p["value"] for p in BROWSER_SPEC["params"] if p["name"].startswith("variant")})
 
     def set_params(**values) -> None:
         # Python-owned parameters are kept as one desired state; "nav" and "sel" are sent only when asked for. The
@@ -1834,6 +1979,12 @@ def _(
             _wake.set()
 
     _labels = set(SAMPLES["label"].to_list())
+    get_mutation, select_variant = mo.state(None)
+    def clear_variant():
+        select_variant(None)
+        browser.clicked_datum = {}
+
+    dismiss_mutation = mo.ui.button(label="Close variant", on_click=lambda _: clear_variant())
 
     _NO_SEL = {"type": "interval", "intervals": {"x": None}}  # an inactive interval: removes the brush
 
@@ -1854,6 +2005,9 @@ def _(
         if _now - _settle["nav_at"] < 0.6 or _now - _settle["sel_at"] < 0.6:
             return
         d = dict(browser.clicked_datum or {})
+        if d.get("variant_id"):
+            select_variant(d["variant_id"])  # independent of the cCRE brush and focus
+            return
         if d.get("label") in _labels:
             set_clicked_focus(d["label"])  # a heatmap row
             return
@@ -1864,21 +2018,27 @@ def _(
 
     browser.observe(_on_params, names=["parameter_values"])
     browser.observe(_on_click, names=["click_revision"])
-    return browser, clear_sel, go_to, push, set_params
+    return ag_layers, browser, clear_sel, clear_variant, dismiss_mutation, get_mutation, go_to, push, select_variant, set_params
 
 
 @app.cell(hide_code=True)
-def _(SAMPLES, SEED, driver_table, get_clicked_focus, mo, pl, refined_ids):
+def _(driver_table, mo):
     # ---- Step 4 controls: which driver locus, and which selected tumor is the focus ----
     _genes = driver_table.value["gene"].unique(maintain_order=True).to_list() if driver_table.value is not None and len(driver_table.value) else []
     locus_dd = mo.ui.dropdown(options=_genes, value=_genes[0] if _genes else None, label="Driver locus")
-    locus_tumors = SAMPLES.filter(pl.col("sample16").is_in(refined_ids)).sort("cohort", "label")
-    _labels = locus_tumors["label"].to_list()
-    _want = get_clicked_focus() or next((l for l in _labels if SEED.get("focus") and SEED["focus"] in l), None)
-    focus_dd = mo.ui.dropdown(options=_labels, value=_want if _want in _labels else (_labels[0] if _labels else None), label="Focus tumor", searchable=True)
     # Any RefSeq gene or a region, typed: overrides the driver dropdown while it holds text; clear it to go back.
     gene_search = mo.ui.text(placeholder="MYC or chr8:127.7–127.8M", label="…or any gene / region", debounce=True)
-    return focus_dd, gene_search, locus_dd, locus_tumors
+    return gene_search, locus_dd
+
+
+@app.cell(hide_code=True)
+def _(SAMPLES, SEED, get_clicked_focus, mo, pl, refined_ids):
+    # A heatmap click changes the focus without recreating the gene/region input.
+    locus_tumors = SAMPLES.filter(pl.col("sample16").is_in(refined_ids)).sort("cohort", "label")
+    _labels = locus_tumors["label"].to_list()
+    _want = get_clicked_focus() or next((label for label in _labels if SEED.get("focus") and SEED["focus"] in label), None)
+    focus_dd = mo.ui.dropdown(options=_labels, value=_want if _want in _labels else (_labels[0] if _labels else None), label="Focus tumor", searchable=True)
+    return focus_dd, locus_tumors
 
 
 @app.cell(hide_code=True)
@@ -2296,6 +2456,559 @@ def _(
 
 
 @app.cell(hide_code=True)
+def _(clear_variant, mo, set_ag_saved):
+    # Only this notebook session owns the token, cached blocks and background jobs.
+    from epifolio import somatic
+
+    # The Connect/Disconnect controls replace themselves via their own callbacks.
+    get_access, set_access = mo.state((None, ""), allow_self_loops=True)
+    get_wgs_batch, set_wgs_batch = mo.state(None)
+    get_sv_pin, set_sv_pin = mo.state(None)
+
+    def disconnect_gdc():
+        _session, _ = get_access()
+        if _session:
+            _session.close()
+        set_access((None, ""))
+        set_wgs_batch(None)
+        set_sv_pin(None)
+        clear_variant()
+        set_ag_saved(None)
+
+    def _switch(value):
+        if value == "Open TCGA":
+            disconnect_gdc()
+        else:
+            clear_variant()
+            set_sv_pin(None)
+            set_ag_saved(None)
+
+    variant_source = mo.ui.dropdown({"Open TCGA": "Open TCGA", "WGS · GDC token required": "WGS",
+                                     "Both · GDC token required": "Both"}, value="Open TCGA", label="Variants", on_change=_switch)
+    variant_color = mo.ui.dropdown({
+        "Cohort membership": "match", "Variant type": "variant_type", "Functional consequence": "effect",
+        "Regulatory context": "context", "Recurrence": "recurrence",
+    }, value="Cohort membership", label="Color by")
+    retry_mutations = mo.ui.run_button(label="Retry mutations", kind="neutral")
+    return (disconnect_gdc, get_access, get_sv_pin, get_wgs_batch, retry_mutations, set_access,
+            set_sv_pin, set_wgs_batch, somatic, variant_color, variant_source)
+
+
+@app.cell(hide_code=True)
+def _(set_params, variant_color, variant_palettes):
+    # Only change GenomeSpy parameters. No data request, dataset replacement or navigation.
+    _colors = variant_palettes[variant_color.value]
+    set_params(variantField=variant_color.value, variantDomain=list(_colors), variantRange=list(_colors.values()))
+
+
+@app.cell(hide_code=True)
+def _(ag_supported, mo, somatic, variant_source):
+    wgs_mode = variant_source.value != "Open TCGA"
+    _scopes = ["Focus", "Selected", "Corces", "Off"] if wgs_mode else ["TCGA", "Corces", "Selected", "Focus", "Off"]
+    mutation_scope = mo.ui.dropdown(_scopes, value=_scopes[0], label="Scope")
+    wgs_small = mo.ui.multiselect(list(somatic.SMALL), value=[somatic.SMALL[0]], label="Small variants")
+    wgs_sv = mo.ui.multiselect(list(somatic.STRUCTURAL) if ag_supported else [], value=["Manta"] if ag_supported else [],
+                               label="Structural variants" if ag_supported else "Restart with GenomeSpy 0.11 for SVs")
+    wgs_pass = mo.ui.checkbox(True, label="PASS only")
+    wgs_types = mo.ui.multiselect(list(somatic.SV_TYPES), value=list(somatic.SV_TYPES), label="Show SV classes")
+    return mutation_scope, wgs_mode, wgs_pass, wgs_small, wgs_sv, wgs_types
+
+
+@app.cell(hide_code=True)
+def _(disconnect_gdc, get_access, mo, set_access, somatic):
+    gdc, _error = get_access()
+
+    def _connect(values):
+        if not values:
+            return
+        _paste, _file = values["paste"].strip(), values["upload"]
+        if bool(_paste) == bool(_file):
+            set_access((None, "Paste one token or upload one token file."))
+            return
+        try:
+            _token = _paste or _file[0].contents.decode("utf-8-sig").strip()
+            set_access((somatic.GDC(_token), ""))
+        except ValueError:
+            set_access((None, "Expected a plain-text GDC token."))
+
+    if gdc is None:
+        _inputs = mo.md("{paste} &nbsp; {upload}").batch(
+            paste=mo.ui.text(kind="password", label="GDC token"),
+            upload=mo.ui.file(multiple=False, max_size=65536, label="Or upload token"),
+        )
+        _form = _inputs.form(submit_button_label="Connect", clear_on_submit=True, bordered=False, on_change=_connect)
+        gdc_controls = mo.vstack([mo.md("Use a trusted local session. Access is checked on the first regional read."),
+                                  _form, *([mo.md(_error)] if _error else [])])
+    else:
+        gdc_controls = mo.ui.button(label="Disconnect GDC", on_click=lambda _: disconnect_gdc())
+    return gdc, gdc_controls
+
+
+@app.cell(hide_code=True)
+def _(SAMPLES, focus_row, locus_tumors, mo, mutation_scope, pl, somatic, wgs_mode, wgs_small, wgs_sv):
+    # A new file selection always resets the explicit multi-participant load.
+    wgs_files, wgs_summary, wgs_picker = [], "", None
+    if wgs_mode and focus_row and mutation_scope.value != "Off":
+        _cohort = focus_row["cohort"]
+        _home = pl.col("cohort") == _cohort
+        _target = {"Corces": SAMPLES.filter(_home)["patient_id"],
+                   "Selected": locus_tumors.filter(_home)["patient_id"],
+                   "Focus": [focus_row["patient_id"]]}[mutation_scope.value]
+        _people = {somatic.participant(p) for p in _target}
+        _workflows = list(wgs_small.value) + list(wgs_sv.value)
+        try:
+            _files = somatic.catalog().filter(
+                (pl.col("cancer_type") == _cohort) & pl.col("tcga_participant_id").is_in(sorted(_people))
+                & pl.col("workflow_type").is_in(_workflows)
+            )
+            _count = _files["tcga_participant_id"].n_unique()
+            wgs_files = _files.to_dicts()
+            wgs_summary = f"{_cohort} · {_count}/{len(_people)} participants with selected WGS files · {len(wgs_files)} files"
+            if not _workflows:
+                wgs_summary = "Choose at least one workflow."
+            elif not wgs_files:
+                wgs_summary += " · No indexed files for this selection."
+            elif _files.select("tcga_participant_id", "workflow_type").is_duplicated().any():
+                wgs_summary += " · Multiple files per participant. Counts use unique patients. Vials may differ."
+                if mutation_scope.value == "Focus":
+                    _opts = {f"{f['workflow_type']} · {f['file_id'][:8]}": f["file_id"] for f in wgs_files}
+                    wgs_picker = mo.ui.multiselect(_opts, value=list(_opts), label="Focus files · GDC ID prefix", full_width=True)
+        except (OSError, pl.exceptions.PolarsError):
+            wgs_summary = "WGS catalog unavailable. Check the Epifolio data assets."
+    wgs_load = mo.ui.button(label="Load selected files", value=0, on_click=lambda n: n+1)
+    return wgs_files, wgs_load, wgs_picker, wgs_summary
+
+
+@app.cell(hide_code=True)
+def _(focus_row, gdc, gdc_controls, locus, mo, mutation_scope, tabs, variant_color, variant_source, wgs_load, wgs_files, wgs_mode,
+      wgs_pass, wgs_picker, wgs_small, wgs_summary, wgs_sv, wgs_types):
+    _out = None
+    if tabs.value == "5 · Locus" and focus_row is not None and locus is not None:
+        _show = wgs_mode and mutation_scope.value != "Off"
+        _items = [variant_source, mutation_scope]
+        if mutation_scope.value != "Off":
+            _items.extend([variant_color, mo.md("<small>Outline = focus participant · size = distinct patients · missing calls do not establish wild type</small>")])
+        if wgs_mode and gdc:
+            _items.append(gdc_controls)
+        _lines = [mo.hstack(_items, justify="start", align="end", wrap=True)]
+        if mutation_scope.value != "Off":
+            _lines.append(mo.md("**Click a variant** to inspect it and explore predicted effects of eligible public alleles with **AlphaGenome 2**. "
+                                "Click a cCRE or **Shift+drag** a region, then open **6 · Elements** for overlapping variants and junctions."))
+        if gdc is None:
+            _lines.append(mo.md("<small>WGS requires approved GDC access and a [GDC token](https://portal.gdc.cancer.gov/). "
+                                "Paste it or upload a token file after choosing WGS or Both.</small>"))
+        if _show:
+            _lines.append(mo.hstack([wgs_small, wgs_sv, wgs_pass], justify="start", align="end", wrap=True))
+            if wgs_picker is not None:
+                _lines.append(wgs_picker)
+            _lines.append(mo.md(f"<small>{wgs_summary}</small>"))
+            if gdc is None:
+                _lines.append(gdc_controls)
+            elif mutation_scope.value != "Focus" and wgs_files and not wgs_load.value:
+                _lines.append(wgs_load)
+            if gdc and wgs_sv.value:
+                _lines.append(mo.hstack([wgs_types, mo.md("<small>Focus junctions · shaded intervals show uncertainty</small>")],
+                    align="end", justify="start", wrap=True))
+        _out = mo.vstack(_lines, gap=0.35)
+    _out
+    return
+
+
+@app.cell(hide_code=True)
+def _(cnv, focus_row, gdc, get_view, locus, mo, mutation_scope, retry_mutations, set_wgs_batch,
+      somatic, tabs, wgs_files, wgs_load, wgs_mode, wgs_picker):
+    # No dependency on PASS, class filters, clicked marks, or AlphaGenome.
+    wgs_key, wgs_request = None, []
+    if gdc and wgs_mode:
+        _view = get_view()
+        _window = somatic.window(_view, cnv.CHROM_OFFSET) if _view else locus
+        _allowed = mutation_scope.value == "Focus" or wgs_load.value
+        if (tabs.value in ("5 · Locus", "6 · Elements") and locus and focus_row and _allowed and _window and
+                0 < _window[2] - _window[1] <= somatic.MAX_SPAN and mo.app_meta().mode != "script"):
+            wgs_request = [f for f in wgs_files if wgs_picker is None or f["file_id"] in wgs_picker.value]
+            if wgs_request:
+                _window = somatic.tile_window(*_window, cnv.CHROM_SIZES[_window[0]])
+                wgs_key = (gdc.epoch, tuple(f["file_id"] for f in wgs_request), _window)
+        if tabs.value == "6 · Elements":
+            # Only a read already started by Locus may complete in Elements.
+            if not gdc.current(wgs_key):
+                wgs_key, wgs_request = None, []
+        else:
+            if retry_mutations.value:
+                set_wgs_batch(None)
+            gdc.request(wgs_key, wgs_request, _window, set_wgs_batch, mo.Thread, retry_mutations.value, include_loaded=True)
+    return wgs_key, wgs_request
+
+
+@app.cell(hide_code=True)
+def _(gdc, get_wgs_batch, wgs_key, wgs_pass, wgs_request):
+    _batch = get_wgs_batch()
+    wgs_loaded = []
+    wgs_records, wgs_status, wgs_error = [], "", ""
+    if wgs_key:
+        if not _batch or _batch[0] != wgs_key:
+            wgs_status = f"Reading {len(wgs_request)} indexed WGS files…"
+        else:
+            _, _rows, _patients, _errors, _loaded_ids = _batch
+            wgs_loaded = [f for f in wgs_request if f["file_id"] in _loaded_ids]
+            wgs_records = [r for r in _rows if not wgs_pass.value or r["filter"] == []]
+            wgs_status = (f"WGS · {len(wgs_request)-len(_errors)}/{len(wgs_request)} files read · "
+                          f"{_patients} participant{'s' if _patients != 1 else ''} queried · "
+                          f"{gdc.received / 1024**2:.2f} MiB this session")
+            if _errors:
+                wgs_error = f"{len(_errors)} files unavailable · " + " · ".join(sorted(set(_errors)))
+    return wgs_error, wgs_loaded, wgs_records, wgs_status
+
+
+@app.cell(hide_code=True)
+def _():
+    # Session-local, single-window cache. Elements may only reuse a matching Locus read.
+    public_cache = {}
+    return (public_cache,)
+
+
+@app.cell(hide_code=True)
+def _(SAMPLES, cnv, focus_row, public_cache, get_view, locus, locus_tumors,
+      mutation_scope, pl, retry_mutations, somatic, tabs, variant_source, wgs_records, wgs_error, wgs_status):
+    # Follow the settled view, including pans inside the padded cCRE window. Never move the browser.
+    _scope = mutation_scope.value
+    _active = tabs.value in ("5 · Locus", "6 · Elements") and focus_row is not None and locus is not None
+    mutation_window, open_ready = None, False
+    _calls = somatic.empty_window()
+    _issues = []
+    mutation_error = ""
+    mutation_note = ""
+    if _active and _scope != "Off":
+        _view = get_view()
+        _win = somatic.window(_view, cnv.CHROM_OFFSET) if _view else locus
+        if not _win or _win[2] - _win[1] > somatic.MAX_SPAN:
+            mutation_note = "Zoom to one chromosome and ≤2 Mb for somatic variants."
+        else:
+            _cohort = focus_row["cohort"]
+            _home = pl.col("cohort") == _cohort
+            _panel = set(SAMPLES.filter(_home)["patient_id"])
+            _selected = set(locus_tumors.filter(_home)["patient_id"])
+            mutation_window = _win
+            _key = (_cohort, *_win)
+            _locus = tabs.value == "5 · Locus"
+            if _locus and retry_mutations.value:
+                public_cache.clear()
+            _public = variant_source.value != "WGS" and (_locus or _key in public_cache)
+            if _public or wgs_records:
+                try:
+                    _calls = somatic.read_window(
+                        *_key, _panel, _selected, focus_row["patient_id"], focus_row["sample16"],
+                        issues=_issues, public=_public, public_cache=public_cache, wgs=wgs_records)
+                    open_ready = _public and _key in public_cache
+                except (OSError, RuntimeError, ValueError) as _exc:
+                    mutation_error = f"Mutations unavailable · {_exc}"
+                mutation_note = (
+                    f"{_cohort} · {_calls.height} alleles · {(_calls['corces'] > 0).sum()} in Corces · "
+                    f"{(_calls['selected'] > 0).sum()} in selection · {_calls['focus'].sum()} in focus"
+                )
+    mutation_rows = somatic.visible(_calls, _scope)
+    if mutation_note and _scope != "Off" and _calls.height:
+        mutation_note += f" · {mutation_rows.height} shown"
+    if _active and _scope != "Off" and variant_source.value != "WGS":
+        _issues.append("UCSC/GDC 2019")
+    if wgs_status:
+        _issues.append(wgs_status)
+    if wgs_error:
+        mutation_error = " · ".join(filter(None, (mutation_error, wgs_error)))
+    mutation_note = " · ".join(filter(None, [mutation_note, *_issues]))
+    return mutation_error, mutation_note, mutation_rows, mutation_window, open_ready
+
+
+@app.cell(hide_code=True)
+def _(e2g_links, get_loaded, locus_ccres, mutation_rows, pl, push, somatic):
+    _loaded = get_loaded()
+    _region = (_loaded["chrom"], _loaded["lo"], _loaded["hi"]) if _loaded else None
+    if locus_ccres.is_empty():
+        allele_hits = pl.DataFrame(schema={"variant_id": pl.String, "_key": pl.String})
+    else:
+        _elements = locus_ccres.with_columns(pl.coalesce("cCRE", "rDHS").alias("_key"))
+        allele_hits = somatic.element_overlaps(mutation_rows, _elements)
+    variant_display_rows = somatic.decorate(mutation_rows, locus_ccres, e2g_links, _region, overlaps=allele_hits)
+    push("mutations", variant_display_rows.drop("callers", "filters"))
+    return allele_hits, variant_display_rows
+
+
+@app.cell(hide_code=True)
+def _(cnv, dismiss_mutation, focus_row, get_ag_saved, get_mutation, get_view, locus, mo, mutation_error, mutation_note, mutation_rows, mutation_scope, pl, retry_mutations, tabs):
+    _out = None
+    ag_pick = None
+    if tabs.value == "5 · Locus" and locus is not None and focus_row is not None:
+        _parts = []
+        if mutation_error:
+            _parts.extend([mo.md(mutation_error), retry_mutations])
+        if mutation_note:
+            _parts.append(mo.md(f"<small>{mutation_note}</small>"))
+        _hit = mutation_rows.filter(pl.col("variant_id") == (get_mutation() or ""))
+        _saved = get_ag_saved()
+        if _hit.height == 1:
+            ag_pick = _hit.row(0, named=True)
+        elif (
+            _saved and _saved[1] is not None and get_view()
+            and _saved[0][:2] == (focus_row["label"], get_mutation())
+            and _saved[3][:2] == (locus, mutation_scope.value)
+        ):
+            # Keep a submitted allele pinned while exploring nearby genes.
+            _pinned = _saved[3][2]
+            _offset = cnv.CHROM_OFFSET[_pinned["chrom"]]
+            _left, _right = get_view()
+            if _right <= _offset + _pinned["start"] or _left >= _offset + _pinned["end"]:
+                ag_pick = _pinned
+                _parts.append(mo.md("**Pinned variant outside view**"))
+        if ag_pick:
+            _r = ag_pick
+            _description = " · ".join(filter(None, (_r["variant_id"], _r.get("gene"), (_r.get("consequence") or "").replace("_", " "),
+                f"{_r['carriers']} distinct patients", _r.get("callers"), _r.get("filters"))))
+            if _r.get("wgs_count"):
+                _description += f" · open {_r['open_count']} / WGS {_r['wgs_count']} / shared {_r['shared_count']}"
+            if _r.get("source") == "WGS":
+                _description += " · Controlled WGS allele stays local"
+                ag_pick = None
+            _parts.append(mo.plain_text(_description))
+            _parts.append(dismiss_mutation)
+        _out = mo.hstack(_parts, justify="start", align="center", wrap=True, gap=0.8) if _parts else None
+    _out
+    return (ag_pick,)
+
+
+@app.cell(hide_code=True)
+def _(cnv, focus_row, get_view, locus, mo, mutation_scope, pl, push, set_params, somatic, tabs, wgs_key,
+      wgs_records, wgs_sv, wgs_types):
+    _win = somatic.window(get_view(), cnv.CHROM_OFFSET) if get_view() else locus
+    _active = bool(tabs.value in ("5 · Locus", "6 · Elements") and wgs_key and wgs_sv.value and wgs_types.value
+                   and _win and focus_row and mutation_scope.value != "Off")
+    junction_rows = somatic.empty_junctions()
+    _summary = None
+    if _active and wgs_records:
+        _by_patient = {}
+        for _record in wgs_records:
+            if _record["caller"] in somatic.STRUCTURAL:
+                _by_patient.setdefault(_record["patient"], []).append(_record)
+        _focus = somatic.participant(focus_row["patient_id"])
+        _carriers = 0
+        for _patient, _calls in _by_patient.items():
+            _rows = somatic.junctions(_calls, *_win, _patient, focus_row["sample16"])
+            _rows = _rows.filter(pl.col("svtype").is_in(wgs_types.value))
+            _carriers += int(not _rows.is_empty())
+            if _patient == _focus:
+                junction_rows = _rows
+        if mutation_scope.value != "Focus" and tabs.value == "5 · Locus":
+            _summary = mo.md(f"<small>Participants with junctions in view · {_carriers} "
+                             f"· focus junctions shown · {junction_rows.height}</small>")
+    push("junctions", junction_rows)
+    set_params(showSV=_active and not junction_rows.is_empty())
+    _summary
+    return (junction_rows,)
+
+
+@app.cell(hide_code=True)
+def _(cnv, dismiss_mutation, focus_row, get_mutation, get_sv_pin, get_view, go_to, junction_rows, locus,
+      mo, pl, set_sv_pin, somatic, tabs, wgs_key, wgs_pass, wgs_types):
+    _out = None
+    _id = get_mutation() or ""
+    if _id.startswith("SV:") and wgs_key and focus_row and tabs.value == "5 · Locus":
+        _context = (wgs_key[:2], focus_row["label"], locus, _id, wgs_pass.value, tuple(wgs_types.value))
+        _pin = get_sv_pin()
+        _hit = junction_rows.filter(pl.col("variant_id") == _id)
+        _original = _pin if _pin and _pin[0] == _context else None
+        # Keep A and B stable even if the partner chromosome reports the reverse mate.
+        _sv = _original[1] if _original else (_hit.row(0, named=True) if _hit.height else None)
+        if _sv:
+            _home = _original[2] if _original else (somatic.window(get_view(), cnv.CHROM_OFFSET) if get_view() else locus)
+            def _jump(chrom, bp):
+                set_sv_pin((_context, _sv, _home))
+                go_to(chrom, max(0, bp-50000), min(cnv.CHROM_SIZES[chrom], bp+50000))
+
+            _buttons = []
+            for _n in (1, 2):
+                _chr, _bp = _sv[f"chrom{_n}"], _sv[f"bp{_n}"]
+                if _chr in cnv.CHROM_SIZES and 0 <= _bp < cnv.CHROM_SIZES[_chr]:
+                    _buttons.append(mo.ui.button(label="View A" if _n==1 else "View B",
+                        on_click=lambda _, c=_chr, p=_bp: _jump(c, p)))
+            if _original and _home:
+                _buttons.append(mo.ui.button(label="Return", on_click=lambda _: go_to(*_home)))
+            _width = _sv["bp2"] - _sv["bp1"] if _sv["geometry"] == "link" else 0
+            _pad = max(100, _width // 10)
+            if _sv["svtype"] in ("DEL", "DUP", "INV") and 0 < _width <= somatic.MAX_SPAN - 2*_pad:
+                def _span(_):
+                    set_sv_pin((_context, _sv, _home))
+                    go_to(_sv["chrom1"], max(0, _sv["bp1"]-_pad), min(cnv.CHROM_SIZES[_sv["chrom1"]], _sv["bp2"]+_pad))
+                _buttons.append(mo.ui.button(label="Show span", on_click=_span))
+            _event = _sv["event_id"]
+            _related = junction_rows.filter(pl.col("event_id") == _event).height if _event else 0
+            _text = (f"{_sv['svtype']} · {_sv['caller']} · {_sv['a']} → {_sv['b']} · {_sv['status']} · "
+                     f"{_sv['sample']} · {_sv['filters']} · tumor support {_sv['support']}")
+            if _related > 1:
+                _text += f" · {_related} junctions in this event in view"
+            _out = mo.hstack([mo.plain_text(_text), *_buttons, dismiss_mutation], align="center", justify="start", wrap=True)
+    _out
+    return
+
+
+@app.cell(hide_code=True)
+def _(ag, mo):
+    _assays = {
+        "Hi-C / Micro-C contacts": "CONTACT_MAPS", "RNA-seq": "RNA_SEQ", "ATAC-seq": "ATAC",
+        "DNase": "DNASE", "CAGE": "CAGE", "TF binding": "CHIP_TF", "Histone marks": "CHIP_HISTONE",
+        "CpG methylation": "METHYLATION", "Splice sites": "SPLICE_SITES", "Splice site usage": "SPLICE_SITE_USAGE",
+        "Splice junctions": "SPLICE_JUNCTIONS", "Single-cell ATAC": "SC_ATAC",
+        "Single-cell gene expression": "SC_GENE_EXPRESSION",
+    }
+    ag_key = mo.ui.text(kind="password", label="AlphaGenome API key")
+    ag_load = mo.ui.run_button(label="Load reference tissues and cells")
+    ag_outputs = mo.ui.multiselect(_assays, value=list(_assays)[:3], label="Assays", full_width=True)
+    ag_length = mo.ui.dropdown(ag.LENGTHS, value="131,072 bp", label="Window")
+    get_ag_catalog, set_ag_catalog = mo.state((None, None))
+    get_ag_saved, set_ag_saved = mo.state(None)
+    ag_clear = mo.ui.button(label="Clear results", on_click=lambda _: set_ag_saved(None))
+    return ag_clear, ag_key, ag_length, ag_load, ag_outputs, get_ag_catalog, get_ag_saved, set_ag_catalog, set_ag_saved
+
+
+@app.cell(hide_code=True)
+def _(ag, ag_key, ag_load, mo, set_ag_catalog):
+    if ag_load.value and mo.app_meta().mode != "script":
+        try:
+            with mo.status.spinner(title="Loading AlphaGenome reference conditions…"):
+                set_ag_catalog((ag.conditions(ag_key.value), None))
+        except (ag.PredictionError, ValueError) as _exc:
+            set_ag_catalog((None, str(_exc)))
+    return
+
+
+@app.cell(hide_code=True)
+def _(get_ag_catalog, mo):
+    ag_catalog, ag_catalog_error = get_ag_catalog()
+    if ag_catalog is None:
+        ag_condition = mo.ui.text(label="Or enter a condition ID", placeholder="e.g. EFO:0002784")
+    else:
+        _choices = {f"{r.name} · {r.biosample_type} · {r.condition}": r.condition for r in ag_catalog.itertuples()}
+        ag_condition = mo.ui.dropdown(_choices, searchable=True, label="Reference tissue, cell type or cell line", full_width=True)
+    return ag_catalog_error, ag_condition
+
+
+@app.cell(hide_code=True)
+def _(ag_catalog_error, ag_condition, ag_key, ag_length, ag_load, ag_outputs, ag_pick, ag_supported, focus_row, gs, mo):
+    # Bind the run button to this visible allele and configuration. No key in the result identity.
+    ag_target = None
+    if ag_supported and ag_pick and ag_condition.value and ag_outputs.value:
+        ag_target = (focus_row["label"], ag_pick["variant_id"], ag_condition.value.strip(), tuple(ag_outputs.value), ag_length.value)
+    ag_submit = mo.ui.run_button(label="Predict both alleles", kind="success", disabled=not (ag_target and ag_key.value.strip()))
+    _out = None
+    if ag_pick and not ag_supported:
+        _out = mo.callout(mo.md(
+            f"**AlphaGenome tracks need genome-spy-python 0.11.0.** This server loaded {gs.__version__}. "
+            "Restart it with `uv run marimo run --no-sandbox notebooks/epifolio_atlas.py`."
+        ), kind="warn")
+    elif ag_pick:
+        _out = mo.vstack([
+            mo.md("**AlphaGenome 2** · Compare predicted reference and alternate alleles in a human reference context. These are model predictions, independent of the patient's measured tracks."),
+            mo.hstack([ag_key, ag_load, mo.md("[Get a key](https://alphagenome.google/)")], justify="start", align="end", wrap=True),
+            *([mo.callout(mo.md(ag_catalog_error), kind="warn")] if ag_catalog_error else []),
+            ag_condition,
+            ag_outputs,
+            mo.hstack([ag_length, ag_submit], justify="start", align="end"),
+            mo.md("<small>Use a trusted local session. Predict sends the verified hg38 allele, interval, condition and selected assays to AlphaGenome. Patient and sample identifiers stay local.</small>"),
+        ], gap=0.45)
+    _out
+    return ag_submit, ag_target
+
+
+@app.cell(hide_code=True)
+def _(ag, ag_key, ag_pick, ag_submit, ag_target, locus, mo, mutation_scope, set_ag_saved):
+    ag_attempt = bool(ag_submit.value and ag_target and ag_pick and mo.app_meta().mode != "script")
+    if ag_attempt:
+        from epifolio.somatic import normalize_variant as _normalize
+
+        try:
+            with mo.status.spinner(title="Checking hg38 and predicting both alleles…"):
+                _pos, _ref, _alt = _normalize(ag_pick)
+                _, _, _condition, _outputs, _length = ag_target
+                _result = ag.predict(
+                    ag_key.value, chrom=ag_pick["chrom"], pos1=_pos, ref=_ref, alt=_alt,
+                    condition=_condition, outputs=_outputs, length=_length,
+                )
+            set_ag_saved((ag_target, _result, None, (locus, mutation_scope.value, ag_pick)))
+        except (ag.PredictionError, ValueError) as _exc:
+            set_ag_saved((ag_target, None, str(_exc)))
+        except OSError:
+            set_ag_saved((ag_target, None, "Could not verify the hg38 reference. Retry when GenomeSpy is reachable."))
+    return (ag_attempt,)
+
+
+@app.cell(hide_code=True)
+def _(ag_pick, ag_target, get_ag_saved):
+    ag_result = ag_error = None
+    _saved = get_ag_saved()
+    if ag_pick and _saved and _saved[0] == ag_target:
+        _, ag_result, ag_error = _saved[:3]
+    return ag_error, ag_result
+
+
+@app.cell(hide_code=True)
+def _(ag, cnv, get_ag_saved, go_to, mo):
+    # These controls depend only on a new prediction, never on a browser pan.
+    _saved = get_ag_saved()
+    _result = _saved[1] if _saved else None
+    _options = ag.channels(_result.prediction) if _result else {}
+    _maps, ag_labels, _initial = ag.choices(_options)
+    ag_contacts = mo.ui.dropdown(_maps, value=next(iter(_maps), None), allow_select_none=True, searchable=True, label="Contact map")
+    ag_channels = mo.ui.multiselect(
+        ag_labels, value=_initial, max_selections=ag.SLOTS, full_width=True,
+        label=f"Visible channels · up to {ag.SLOTS} · training support",
+    )
+    ag_mode = mo.ui.radio({"All": "All", "REF": "REF", "ALT": "ALT", "ALT − REF": "Delta"}, value="All", inline=True)
+
+    def _show_interval(_):
+        if _result:
+            _iv = _result.interval
+            go_to(_iv.chromosome, max(0, _iv.start), min(cnv.CHROM_SIZES[_iv.chromosome], _iv.end))
+
+    ag_zoom = mo.ui.button(label="Show interval", on_click=_show_interval)
+    return ag_channels, ag_contacts, ag_labels, ag_mode, ag_zoom
+
+
+@app.cell(hide_code=True)
+def _(ag_channels, ag_contacts, ag_labels, ag_layers, ag_mode, ag_result, browser, cnv, get_view, push, set_params):
+    _labels = {v: k for k, v in ag_labels.items()}
+    ag_messages = ag_layers.update(
+        ag_result, [(_labels[c], c) for c in ag_channels.value], ag_contacts.value,
+        ag_mode.value, get_view(), cnv.CHROM_OFFSET, browser, push, set_params,
+    )
+    return (ag_messages,)
+
+
+@app.cell(hide_code=True)
+def _(ag_channels, ag_clear, ag_contacts, ag_error, ag_messages, ag_mode, ag_result, ag_zoom, mo):
+    _out = None
+    if ag_error:
+        _out = mo.callout(mo.md(ag_error), kind="warn")
+    elif ag_result is not None:
+        _iv = ag_result.interval
+        _items = [
+            mo.md(f"**{ag_result.variant}** · {ag_result.condition} · hg38 {_iv.chromosome}:{_iv.start + 1:,}–{_iv.end:,} · {ag_result.version}"),
+            *[mo.callout(mo.md(w), kind="warn") for w in (*ag_result.warnings, *ag_messages)],
+        ]
+        if ag_channels.options:
+            _items.append(ag_channels)
+        _items.append(mo.hstack([
+            *([ag_contacts] if ag_contacts.options else []), ag_mode, ag_zoom, ag_clear,
+        ], justify="start", align="center", wrap=True))
+        if not ag_channels.value and not ag_contacts.value:
+            _items.append(mo.md("No channels visible. Choose a channel above to display its predictions."))
+        else:
+            _items.append(mo.md("<small>Predictions below the mutation track · paired scales for REF and ALT · green for gain and rose for loss in ALT − REF.</small>"))
+            if ag_contacts.value and ag_mode.value == "All":
+                _items.append(mo.md("<small>Contact maps show the near-diagonal region. Select a single view to expand the triangle.</small>"))
+        _out = mo.vstack(_items, gap=0.45)
+    _out
+    return
+
+
+@app.cell(hide_code=True)
 def _(CCRE_CLASSES, CN_COLORS, CN_LEVELS, NMF_COLORS, PROGRAMS, browser, mo):
     # ---- The genome browser, displayed once by a cell with no reactive inputs, so it is never re-mounted ----
     def _sw(c, t):
@@ -2314,6 +3027,23 @@ def _(CCRE_CLASSES, CN_COLORS, CN_LEVELS, NMF_COLORS, PROGRAMS, browser, mo):
         "click a heatmap row = focus that tumor</span></div>"
     )
     mo.Html(f"<div id='epifolio-atlas-browser'>{mo.as_html(browser).text}{_legend}</div>")
+
+
+@app.cell(hide_code=True)
+def _(ag, ag_channels, ag_labels, ag_result, mo):
+    # Keep sortable feature values below the browser, off the viewport update path.
+    _tables = {}
+    if ag_result is not None:
+        for _label, _channel in ag_labels.items():
+            if _channel in ag_channels.value and _channel[0] in {"SPLICE_JUNCTIONS", "SC_GENE_EXPRESSION"}:
+                try:
+                    _rows = ag.feature_table(ag_result.prediction, _channel, ag_result.variant)
+                except ValueError:
+                    continue  # The track displays the validation error above.
+                if _rows.height:
+                    _tables[_label] = mo.ui.table(_rows, selection=None, page_size=8, label="All features · hg38 BED coordinates")
+    mo.accordion(_tables) if _tables else None
+    return
 
 
 @app.cell(hide_code=True)
@@ -2338,15 +3068,15 @@ def _(class_chips, get_sel, locus_ccres, pl, set_params, set_zpick):
     _browser = []
     if _sel is not None:
         _c, _a, _b, _how = _sel
-        _browser = locus_ccres.filter((pl.col("chrom") == _c) & (pl.col("end") >= _a) & (pl.col("start") <= _b))["rDHS"].to_list()
+        _browser = locus_ccres.filter((pl.col("chrom") == _c) & (pl.col("end") > _a) & (pl.col("start") < _b))["rDHS"].to_list()
     sel_ccres = locus_ccres.filter(pl.col("rDHS").is_in(_browser))
     if class_chips.value:
         sel_ccres = sel_ccres.filter(pl.col("class").is_in(class_chips.value))
     set_params(pickKey="|".join(sel_ccres["cCRE"].drop_nulls().to_list()))
-    if not _browser:
+    if _sel is None:
         sel_note = "Shift+drag on the cCRE, ATAC heatmap or accessibility tracks in Locus, or click a cCRE there"
     else:
-        sel_note = f"{sel_ccres.height} cCREs ({_how} {_c}:{_a:,}–{_b:,})"
+        sel_note = f"{sel_ccres.height} cCRE{'s' if sel_ccres.height != 1 else ''} ({_how} {_c}:{_a:,}–{_b:,})"
     return sel_ccres, sel_note
 
 
@@ -2468,6 +3198,163 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    element_tab = mo.ui.tabs({k: "" for k in ("Elements", "Small variants", "SVs", "Motif instances")})
+    variant_area = mo.ui.dropdown(["Selected interval", "Selected cCREs", "Scatter pick"],
+                                  value="Selected interval", label="Show variants in")
+    element_filter = mo.ui.dropdown(["All", "With variants", "With focus variants", "With SV breakpoints", "With SV spans"],
+                                    value="All", label="Element rows")
+    mark_focus = mo.ui.checkbox(False, label="Outline focus variants")
+    mark_breaks = mo.ui.checkbox(False, label="Outline SV breakpoints")
+    return element_tab, variant_area, element_filter, mark_focus, mark_breaks
+
+
+@app.cell(hide_code=True)
+def _(allele_hits, elem_base, focus_row, gdc, get_sel, junction_rows, mutation_error, mutation_scope,
+      mutation_window, open_ready, somatic, tabs, variant_display_rows, variant_source, wgs_loaded,
+      wgs_mode, wgs_status, wgs_types):
+    # Only intersect data already acquired in Locus. Motif and scatter controls never fetch variants.
+    selection_data, element_counts, selection_status = None, None, ""
+    small_ready, sv_ready = False, False
+    _sel = get_sel()
+    if tabs.value == "6 · Elements" and _sel and focus_row:
+        _chrom, _lo, _hi, _ = _sel
+        _notes = [f"{variant_source.value} · {mutation_scope.value} · {focus_row['label']}"]
+        if mutation_scope.value == "Off":
+            _notes.append("Variants are off in Locus.")
+        elif not mutation_window:
+            _notes.append("Open Locus and zoom to one chromosome within 2 Mb to load variants.")
+        elif _lo >= _hi or mutation_window[0] != _chrom or mutation_window[2] <= _lo or mutation_window[1] >= _hi:
+            _notes.append("Selection outside the loaded variant window. Return to Locus to select the region again.")
+        else:
+            _left, _right = max(_lo, mutation_window[1]), min(_hi, mutation_window[2])
+            if (_left, _right) != (_lo, _hi):
+                _notes.append(f"Partial selection · only {_chrom}:{_left:,}–{_right:,} loaded.")
+            _wgs_small = any(f["workflow_type"] in somatic.SMALL for f in wgs_loaded)
+            small_ready = open_ready or _wgs_small
+            sv_ready = bool(wgs_types.value) and any(
+                f["workflow_type"] in somatic.STRUCTURAL and
+                f["tcga_participant_id"] == somatic.participant(focus_row["patient_id"]) for f in wgs_loaded)
+            if wgs_mode:
+                _notes.append(wgs_status or ("WGS requires a GDC token in Locus." if gdc is None
+                                             else "No WGS files loaded for this selection. Check Locus."))
+            if mutation_error:
+                _notes.append(mutation_error)
+            if not small_ready and not sv_ready:
+                _notes.append("No matching variant data loaded.")
+            else:
+                selection_data = somatic.selection_overlaps(
+                    variant_display_rows, allele_hits, junction_rows, elem_base, (_chrom, _left, _right))
+                element_counts = somatic.element_counts(elem_base, *selection_data[2:],
+                                                       public=open_ready, wgs=_wgs_small, structural=sv_ready)
+        selection_status = " · ".join(_notes)
+    return element_counts, selection_data, selection_status, small_ready, sv_ready
+
+
+@app.cell(hide_code=True)
+def _(element_counts, element_filter, elements_view, get_zpick, pl, selection_data, variant_area):
+    # Filter the allele and junction rows by stable keys, never by the displayed row order.
+    element_rows = elements_view
+    _pick = set(get_zpick()) & set(element_rows["cCRE"].to_list())
+    if _pick:
+        element_rows = element_rows.filter(pl.col("cCRE").is_in(sorted(_pick)))
+    selected_variants = selected_svs = None
+    overlapping_count = 0
+    if selection_data is not None:
+        _alleles, _svs, _small_hits, _sv_hits = selection_data
+        element_rows = element_rows.join(element_counts, left_on="cCRE", right_on="_key", how="left", maintain_order="left")
+        _require = {"With variants": "Variants", "With focus variants": "Focus variants",
+                    "With SV breakpoints": "SV breakpoints", "With SV spans": "SV spans"}.get(element_filter.value)
+        if _require:
+            element_rows = element_rows.filter(pl.col(_require) > 0)
+        if variant_area.value != "Selected interval":
+            _keys = element_counts
+            if _require:
+                _keys = _keys.filter(pl.col(_require) > 0)
+            if variant_area.value == "Scatter pick":
+                _keys = _keys.filter(pl.col("_key").is_in(sorted(_pick)))
+            _small_hits = _small_hits.join(_keys, on="_key", how="semi")
+            _sv_hits = _sv_hits.join(_keys, on="_key", how="semi")
+        _how = "left" if variant_area.value == "Selected interval" else "inner"
+        _ids = _small_hits.group_by("variant_id").agg(pl.col("_key").unique().sort().str.join(", ").alias("Selected cCREs"))
+        selected_variants = (_alleles.join(_ids, on="variant_id", how=_how)
+                             .with_columns(pl.col("Selected cCREs").fill_null("—")).sort("start", "variant_id"))
+        _relations = {"Breakpoint cCREs": pl.col("breakpoints") > 0, "Span overlaps cCREs": pl.col("span"),
+                      "Fully enclosed cCREs": pl.col("encompassed"), "Confidence interval cCREs": pl.col("uncertain")}
+        _links = _sv_hits.group_by("variant_id").agg(
+            pl.col("_key").filter(_match).sort().str.join(", ").alias(_label) for _label, _match in _relations.items()
+        )
+        selected_svs = (_svs.join(_links, on="variant_id", how=_how)
+                        .with_columns(pl.col(list(_relations)).replace("", "—").fill_null("—")).sort("bp1", "variant_id"))
+        overlapping_count = len(set(_small_hits["_key"]) | set(_sv_hits["_key"]))
+    return element_rows, overlapping_count, selected_variants, selected_svs
+
+
+@app.cell(hide_code=True)
+def _(mo, pl, selected_svs, selected_variants, small_ready, sv_ready):
+    small_table = junction_table = None
+    def _table(rows):
+        return mo.ui.table(rows, selection="single", hidden_columns=["variant_id"], show_download=False,
+                           show_column_summaries=False, show_data_types=False, page_size=10, max_height=450)
+    if small_ready and selected_variants.height:
+        small_table = _table(selected_variants.select(
+            "variant_id", pl.format("{}:{}", "chrom", pl.col("start")+1).alias("hg38 start"),
+            "ref", "alt", "gene", "consequence", "Selected cCREs", "context", "source", "carriers", "focus",
+            "sample_match", "open_count", "wgs_count", "shared_count", "elements", "targets", "callers", "filters"
+        ).rename({"carriers":"Patients", "sample_match":"Same sample/vial", "elements":"Focus cCREs · ATAC z · CN",
+                  "targets":"rE2G targets", "context":"cCRE class", "open_count":"Open", "wgs_count":"WGS", "shared_count":"Shared"}))
+    if sv_ready and selected_svs.height:
+        junction_table = _table(selected_svs.select(
+            "variant_id", "svtype", "a", "b", "Breakpoint cCREs", "Span overlaps cCREs",
+            "Fully enclosed cCREs", "Confidence interval cCREs", "breakpoints", "span", "encompassed",
+            "uncertain", "caller", "support", "filters", "sample", "status"
+        ).rename({"svtype":"Type", "a":"A", "b":"B", "breakpoints":"Ends in interval", "span":"Span overlaps",
+                  "encompassed":"Encloses interval", "uncertain":"CI overlaps", "sample":"Sample match"}))
+    return junction_table, small_table
+
+
+@app.cell(hide_code=True)
+def _(element_tab, junction_table, mo, pl, select_variant, selected_svs, selected_variants, small_table,
+      sv_ready, small_ready, visit_locus):
+    variant_panel = None
+    if element_tab.value in ("Small variants", "SVs"):
+        _sv = element_tab.value == "SVs"
+        _table = junction_table if _sv else small_table
+        _ready = sv_ready if _sv else small_ready
+        _parts = []
+        if not _ready:
+            _parts.append(mo.md("No focus SV data loaded. Choose a WGS structural workflow in Locus." if _sv
+                                else "No small-variant data loaded. Check the source and scope in Locus."))
+        elif _table is None:
+            _parts.append(mo.md("No matching calls in the loaded data for this selection."))
+        else:
+            _parts.extend([mo.md("Select a junction to inspect its breakpoints in Locus." if _sv else
+                                 "Select a row to inspect it in Locus. Only eligible public alleles can be sent to AlphaGenome 2."), _table])
+            if _table.value is not None and len(_table.value):
+                _id = _table.value["variant_id"][0]
+                _rows = selected_svs if _sv else selected_variants
+                _match = _rows.filter(pl.col("variant_id") == _id)
+                if _match.height == 1:
+                    _row = _match.row(0, named=True)
+                    def _open(_, key=_id):
+                        select_variant(key)
+                        visit_locus(lambda n: n+1)
+                    if _sv:
+                        _text = f"{_row['svtype']} · {_row['a']} → {_row['b']} · {_row['caller']} · {_row['status']}"
+                        _action = "View breakpoints in Locus"
+                    else:
+                        _text = f"{_id} · {_row['gene'] or '—'} · {_row['consequence'] or 'Unannotated'} · {_row['elements']}"
+                        _action = "View in Locus"
+                        if _row["source"] == "WGS":
+                            _text += " · Controlled WGS allele stays local"
+                        else:
+                            _action = "Explore with AlphaGenome 2 in Locus"
+                    _parts.extend([mo.plain_text(_text), mo.ui.button(label=_action, on_click=_open)])
+        variant_panel = mo.vstack(_parts)
+    return (variant_panel,)
+
+
+@app.cell(hide_code=True)
 def _(
     CCRE_CLASSES,
     CN_COLORS,
@@ -2479,9 +3366,12 @@ def _(
     elem_base,
     elem_motifs,
     elem_targets,
+    element_counts,
     get_zpick,
     go,
     locus_gene,
+    mark_breaks,
+    mark_focus,
     mo,
     model_labels,
     pl,
@@ -2570,13 +3460,21 @@ def _(
         # Tumor vs normal: one dot per cCRE with reads in both, colored by class; the diagonal is "no change".
         _tg = elem_targets.group_by("_key").agg((pl.col("gene") + " (" + pl.col("score").round(2).cast(pl.String) + ")").sort().str.join(", ").alias("targets"))
         _sc = _b.filter(pl.col("_dz").is_not_null()).join(_tg, on="_key", how="left").with_columns(pl.col("targets").fill_null("—"), pl.col("nmf").fill_null("none"))
+        if element_counts is not None:
+            _sc = _sc.join(element_counts, on="_key", how="left", maintain_order="left")
+        _sc = _sc.with_columns(
+            (pl.col("Focus variants").fill_null(0) > 0 if element_counts is not None and mark_focus.value else pl.lit(False)).alias("_focus"),
+            (pl.col("SV breakpoints").fill_null(0) > 0 if element_counts is not None and mark_breaks.value else pl.lit(False)).alias("_break"))
         _fig_z = go.Figure()
         for _k in _classes:
             _d = _sc.filter(pl.col("class") == _k)
             if _d.height:
                 _fig_z.add_scatter(
                     x=_d["healthy_z"].to_list(), y=_d["tumor_z"].to_list(), mode="markers", name=_k,
-                    marker=dict(color=CCRE_CLASSES.get(_k, _GRAY), size=7, opacity=0.8, line=dict(width=0.5, color="#ffffff")),
+                    marker=dict(color=CCRE_CLASSES.get(_k, _GRAY), size=7, opacity=0.8,
+                                line=dict(width=[2 if a or b else 0.5 for a,b in _d.select("_focus","_break").iter_rows()],
+                                          color=["#7c3aed" if a and b else "#dc2626" if b else "#0f172a" if a else "#ffffff"
+                                                 for a,b in _d.select("_focus","_break").iter_rows()])),
                     customdata=_d.select("_key", "nmf", "targets").rows(),
                     # "cCRE=%{…}": marimo returns each "name=%{…}" part of the template as a field of a selected point.
                     hovertemplate="cCRE=%{customdata[0]}<br>tumor z %{y:.2f} · normal z %{x:.2f}<br>%{customdata[1]} · %{customdata[2]}<extra></extra>",
@@ -2653,42 +3551,25 @@ def _(
     INTOGEN_RELEASE,
     PROGRAMS,
     add_axes,
-    class_chips,
     clear_brush_btn,
-    clear_pick_btn,
     clinical_views,
-    cohort_table,
     color_dd,
     driver_table,
-    elements_view,
-    family_filter,
-    focus_row,
-    get_zpick,
     heatmap_plot,
     intogen_cancers,
     intogen_grid,
     lens_dd,
-    locus,
     metadata_summary,
     mo,
     model_dd,
-    motif_note,
-    motif_rows,
-    motif_view,
     patient_card,
     patients_table,
     pca_ids,
     pca_widget,
-    pl,
     program_dd,
     refine_note,
     rppa_view,
-    sel_note,
-    selection_source,
     sort_dd,
-    summary_note,
-    summary_split,
-    summary_view,
     tabs,
 ):
     def _hint(text):
@@ -2696,9 +3577,7 @@ def _(
 
     _out = None
     _t = tabs.value
-    if _t == "1 · Cancers":
-        _out = mo.vstack([_hint("Tick cancers to take all of their tumors, or brush tumors on the NMF atlas."), cohort_table])
-    elif _t == "2 · NMF atlas":
+    if _t == "2 · NMF atlas":
         _prog = f" · {program_dd.value} is row <i>Comp {PROGRAMS.index(program_dd.value)}</i>" if program_dd.value in PROGRAMS else ""
         _out = mo.vstack(
             [
@@ -2740,32 +3619,114 @@ def _(
                     else driver_table,
                 ]
             )
-    elif _t == "6 · Elements":
+    _out
+
+
+@app.cell(hide_code=True)
+def _(
+    class_chips,
+    clear_pick_btn,
+    driver_table,
+    element_counts,
+    element_filter,
+    element_rows,
+    element_tab,
+    family_filter,
+    focus_row,
+    get_zpick,
+    go,
+    locus,
+    mark_breaks,
+    mark_focus,
+    metadata_summary,
+    mo,
+    model_dd,
+    motif_note,
+    motif_rows,
+    motif_view,
+    pl,
+    program_dd,
+    refine_note,
+    sel_note,
+    selected_svs,
+    selected_variants,
+    selection_status,
+    selection_source,
+    small_ready,
+    summary_note,
+    summary_split,
+    summary_view,
+    sv_ready,
+    tabs,
+    variant_area,
+    variant_panel,
+    overlapping_count,
+    wgs_mode,
+):
+    def _hint(text):
+        return mo.md(f"<span style='font-size:.8rem;opacity:.7'>{text}</span>")
+
+    _out = None
+    _t = tabs.value
+    if _t == "6 · Elements":
         # Only cCREs with reads in both the focus tumor and its matched normal are on the scatter, so a pick keeps only those.
-        _zp = set(get_zpick()) & set(elements_view["cCRE"].to_list())
-        _right = mo.ui.tabs(
-            {
-                ("Elements · scatter pick" if _zp else "Elements"): mo.ui.table(
-                    elements_view.filter(pl.col("cCRE").is_in(list(_zp))) if _zp else elements_view,
-                    selection=None,
-                    page_size=12,
-                    show_column_summaries=False,
-                    max_height=520,
-                    # Each ENCODE v4 cCRE opens on SCREEN from its own, visibly linked column.
-                    format_mapping={
-                        "ENCODE SCREEN": lambda v: mo.Html(
-                            f"<a href='https://screen.wenglab.org/GRCh38/ccre/{v}' target='_blank' rel='noopener' "
-                            "style='color:#2563eb;text-decoration:underline'>Inspect on SCREEN ↗</a>"
-                        ) if v else "—"
-                    },
-                ),
-                "Motif instances": (
-                    mo.ui.table(motif_view.select("model", "family", pl.exclude("model", "family", "source")), selection=None, page_size=12, show_column_summaries=False, max_height=520)
-                    if motif_view is not None
-                    else _hint("No motif instances read yet: select cCREs first.")
-                ),
-            }
-        )
+        _extra, _highlights = [], []
+        if selection_status:
+            _extra.append(mo.plain_text(selection_status))
+        if element_counts is not None:
+            _stats = []
+            if small_ready:
+                _stats.append(f"**{selected_variants.height}** small alleles · **{selected_variants['focus'].sum()}** in focus")
+            if sv_ready:
+                _stats.append(f"**{selected_svs.height}** focus junction calls · **{selected_svs['breakpoints'].sum()}** ends in interval")
+            _stats.append(f"**{overlapping_count}** overlapping cCRE{'s' if overlapping_count != 1 else ''}")
+            _extra.append(mo.hstack([variant_area, mo.md(" · ".join(_stats))], justify="start", align="center", wrap=True))
+            if variant_area.value == "Scatter pick" and not get_zpick():
+                _extra.append(_hint("Lasso points on the accessibility scatterplot to select cCREs."))
+            _note = "Counts use loaded calls only. Missing counts indicate unavailable data."
+            if small_ready:
+                _note += " Shared alleles count once."
+            if sv_ready:
+                _note += " Focus junctions count separately per file, including repeats across workflows. Indexed reads can miss distant breakpoints."
+            _extra.append(_hint(_note))
+            def _bars(rows, field, title):
+                _counts = rows.group_by(field).len().sort("len")
+                _fig = go.Figure(go.Bar(y=_counts[field].to_list(), x=_counts["len"].to_list(), orientation="h",
+                                        text=_counts["len"].to_list(), marker_color="#0f766e"))
+                _fig.update_layout(title=dict(text=title, font=dict(size=13)), height=250, template="plotly_white",
+                                   margin=dict(l=10,r=15,b=20,t=36), yaxis=dict(automargin=True), xaxis=dict(rangemode="tozero"))
+                return _fig
+            _figures = []
+            if small_ready and selected_variants.height:
+                _figures.extend([_bars(selected_variants, "effect", "Small alleles by consequence"),
+                                 _bars(selected_variants, "context", "Small alleles by cCRE class")])
+            if sv_ready and selected_svs.height:
+                _figures.append(_bars(selected_svs, "svtype", "Focus junctions by type"))
+            if _figures:
+                _extra.append(mo.accordion({"Variant summary": mo.hstack(_figures, widths="equal")}))
+            if summary_view is not None:
+                _legend = [label for enabled, label in [(small_ready, "Black · focus allele"), (sv_ready, "Red · breakpoint"),
+                                                         (small_ready and sv_ready, "Purple · both")] if enabled]
+                _highlights.append(mo.hstack([*([mark_focus] if small_ready else []), *([mark_breaks] if sv_ready else []),
+                                               _hint(" &nbsp; ".join(_legend))],
+                                              align="center", justify="start", wrap=True))
+        if element_tab.value == "Elements":
+            _table = mo.ui.table(
+                element_rows, selection=None, page_size=12, show_column_summaries=False, max_height=520,
+                show_download=not wgs_mode or element_counts is None,
+                format_mapping={"ENCODE SCREEN": lambda v: mo.Html(
+                    f"<a href='https://screen.wenglab.org/GRCh38/ccre/{v}' target='_blank' rel='noopener' "
+                    "style='color:#2563eb;text-decoration:underline'>Inspect on SCREEN ↗</a>"
+                ) if v else "—"},
+            )
+            _right = mo.vstack([*([element_filter] if element_counts is not None else []),
+                                *([_hint("Showing the scatter pick.")] if get_zpick() else []), _table])
+        elif element_tab.value == "Motif instances":
+            _right = (mo.ui.table(motif_view.select("model", "family", pl.exclude("model", "family", "source")),
+                                  selection=None, page_size=12, show_column_summaries=False, max_height=520)
+                      if motif_view is not None else _hint("No motif instances read yet. Select cCREs first."))
+        else:
+            _right = variant_panel
         _out = mo.vstack(
             [
                 mo.hstack(
@@ -2780,7 +3741,10 @@ def _(
                     f"{sel_note} · ENCODE ChromBPNet motif instances read for {motif_note or 'no cCREs yet'} (unvalidated calls left out)"
                 ),
                 *([] if locus is not None else [_hint("Open a driver locus first.")]),
+                *_extra,
+                *_highlights,
                 *([summary_view, _hint(summary_note)] if summary_view is not None else []),
+                element_tab,
                 _right,
             ]
         )

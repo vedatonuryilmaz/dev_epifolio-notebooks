@@ -20,8 +20,10 @@ dependencies = [
     "polars>=1.42.0",
     "wigglystuff>=0.5.9",
     "dtour>=0.4.4",
-    "genome-spy-python[arrow]>=0.10.0",
+    "genome-spy-python[arrow]==0.11.0",
     "pybigwig>=0.3.24",
+    "alphagenome==2.1.0",
+    "oxbow==0.8.2",
 ]
 
 [tool.uv.sources]
